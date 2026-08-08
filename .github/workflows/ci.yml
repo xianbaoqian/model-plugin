@@ -1,0 +1,145 @@
+name: ci
+
+# Three questions, three jobs:
+#   pinned     — does the plugin work on the build we promise? (every push)
+#   extraction — is our copy still upstream's file plus the two known edits? (every push)
+#   nightly    — has vLLM main broken us since yesterday? (daily, and this is the point)
+#
+# The nightly job is the reason an out-of-tree model repo can survive at all. vLLM ships
+# a minor release every ~14 days and its model-facing internals are not a public API, so
+# breakage is a matter of when. Without a daily probe the owner finds out from a user
+# months later — which is how vLLM's own reference model plugin ended up pinned at
+# `vllm<=0.24.0` while upstream shipped 0.25, 0.26 and 0.27.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+env:
+  # Keep in lockstep with the newest entry in VERIFIED_BUILDS (_compat.py).
+  PINNED_VLLM: "0.26.0"
+
+jobs:
+  pinned:
+    name: "vLLM pinned release (CPU)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # vllm._C dlopens libnuma; the torch inductor CPU backend compiles C++ that
+      # #includes Python.h even under enforce_eager, so it needs g++ AND the headers.
+      # All three fail late and confusingly if missing — found by running the documented
+      # install in a clean Ubuntu 24.04 container.
+      #
+      # Every step below invokes .venv/bin/python directly. NOT `uv run`: in a directory
+      # with a pyproject.toml, `uv run` re-syncs from it and silently replaces the pinned
+      # vllm==X.Y.Z+cpu wheel with PyPI's CUDA build, after which nothing generates.
+      - name: system deps
+        run: sudo apt-get update -qq && sudo apt-get install -y libnuma1 g++ python3-dev
+
+      - name: install vLLM (pinned CPU wheel)
+        run: |
+          uv venv --python 3.12
+          uv pip install "vllm==${PINNED_VLLM}+cpu" \
+            --extra-index-url "https://wheels.vllm.ai/${PINNED_VLLM}/cpu" \
+            --index-strategy first-index --torch-backend cpu
+
+      - name: install plugin
+        run: uv pip install -e '.[test]'
+
+      - name: selfcheck (must be a verified build)
+        run: .venv/bin/python -m vllm_gptneox_plugin.selfcheck --strict
+
+      - name: full suite, including real generation
+        run: .venv/bin/python -m pytest -q
+
+  extraction:
+    name: "extraction is honest"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # Stdlib only — fetches the upstream file from raw.githubusercontent.com.
+      - name: gpt_neox.py is upstream's file plus exactly the known import rewrites
+        run: python tools/extract_from_vllm.py --vllm-ref "v${PINNED_VLLM}" --check
+
+  nightly:
+    name: "vLLM main (early warning)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # PRs do not need this; it is a watch on upstream, not on the change under review.
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # There is currently no Linux CPU nightly wheel — https://wheels.vllm.ai/nightly/cpu
+      # publishes only a macOS arm64 build. The manylinux CUDA nightly installs fine on a
+      # CPU runner with CPU torch; `vllm._C` is absent and vLLM tolerates that. Imports
+      # are all the API probe needs, so no GPU is required to detect a refactor.
+      - name: install vLLM nightly with CPU torch
+        run: |
+          uv venv --python 3.12
+          uv pip install vllm --prerelease=allow \
+            --extra-index-url https://wheels.vllm.ai/nightly \
+            --index-strategy first-index --torch-backend cpu
+
+      - name: install plugin
+        run: uv pip install -e '.[test]'
+
+      - name: record which build we are testing
+        run: |
+          .venv/bin/python -c "import vllm; print('vLLM under test:', vllm.__version__)" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      # Not --strict: being newer than VERIFIED_BUILDS is expected here and is not a
+      # failure. A missing symbol is. That distinction is what keeps this signal worth
+      # reading instead of permanently red.
+      - name: API surface probe
+        run: .venv/bin/python -m vllm_gptneox_plugin.selfcheck | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: fast tests
+        run: .venv/bin/python -m pytest -q -m "not weights"
+
+      - name: file an issue if upstream broke us
+        if: failure()
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const title = "vLLM main broke the plugin";
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: "open", labels: "upstream-drift",
+            });
+            const body = `The nightly probe against vLLM \`main\` failed.\n\n` +
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}` +
+              `/actions/runs/${context.runId}\n\n` +
+              `Likely an upstream refactor moved a symbol the model imports. ` +
+              `Re-extract with \`python tools/extract_from_vllm.py --vllm-ref main\`, ` +
+              `refresh \`REQUIRED_VLLM_API\`, then record the build.`;
+            if (open.length) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: open[0].number, body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title, body, labels: ["upstream-drift"],
+              });
+            }
