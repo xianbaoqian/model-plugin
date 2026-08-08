@@ -33,23 +33,35 @@ atomic, CI-verified, one-author edit into distributed, uncoordinated, silent bre
 The only way an out-of-tree model survives is if it **detects** that breakage
 automatically and cheaply. That is what this repo is built around.
 
-## Three layers of version lock, because one is not enough
+## The version lock is the pip pin, and nothing else
 
-| Layer | Mechanism | Catches | Misses |
-|---|---|---|---|
-| `vllm>=0.26.0` | pip metadata | grossly old installs | everything that breaks inside the range — which is all of it |
-| `VERIFIED_BUILDS` | table in `_compat.py` | "nobody ran the tests on this build" | nothing, but it only warns |
-| `probe_api_surface()` | 21 import checks | the symbol actually moved | signature changes that still import |
+`dependencies = ["vllm>=0.26.0"]` in `pyproject.toml`. That is the whole enforceable lock,
+and it is deliberately a floor rather than a cap: an `==` pin takes the version choice away
+from the operator, who may want a newer vLLM for an unrelated fix, and it would be stale
+within two weeks anyway — vLLM shipped 7 minor releases in the 101 days to 2026-08-07.
+Capping buys nothing when the breakages land *inside* the range.
 
-The pip layer is deliberately weak. An `==` pin makes the plugin uninstallable next to
-any other plugin, and would be stale within two weeks — vLLM shipped 7 minor releases in
-the 101 days to 2026-08-07. Capping the range buys nothing when the breakages land
-inside it.
+Nothing else in this repo checks versions, and that is a correction, not an omission.
+This plugin previously carried a 302-line `_compat.py` implementing a "three-layer lock":
+a hand-maintained table of the 21 vLLM symbols the model imports, a probe that imported
+them one at a time, and a `VERIFIED_BUILDS` table. Three things killed it:
 
-The probe is the layer that earns its keep, and it is honest about its limit: it proves
-symbols still *exist*, not that they still *mean the same thing*. `get_rope` losing a
-keyword argument imports fine and fails later. Only the `weights` tests catch that,
-which is why the pinned CI job runs them.
+1. **The probe was a reimplementation of `import`.** `from vllm…attention import Attention`
+   already raises `ImportError: cannot import name 'Attention' from …`, naming the symbol
+   and the module. The table restated information that lives in the model file, and a test
+   existed only to keep the restatement in sync.
+2. **It gave a false green when it mattered.** During a clean-room run where `uv run` had
+   swapped the CPU wheel for the CUDA one and nothing could generate, the probe reported
+   `API surface: all 21 symbols present`. It verified that names resolve — never the thing
+   at risk.
+3. **`VERIFIED_BUILDS` could not grow.** Its own rule — record only after a green `pytest`
+   — cannot be satisfied by the nightly leg, which installs a CUDA wheel on a CPU runner
+   and therefore cannot generate. A rule that cannot be met is not a rule.
+
+What survives is one string, `TESTED_VLLM`, used solely to make the import error in
+`model.py` actionable. The detector is not a probe; it is **CI running the real tests
+against vLLM main every morning**, which is the one variable that separated
+`vllm-gguf-plugin` (healthy, upstream CI) from `bart-plugin` (three minors stale, none).
 
 ## Why `register()` does almost nothing
 
@@ -57,11 +69,16 @@ vLLM calls plugin entry points in **every** process it creates — API server, e
 core, and each TP/PP worker — and its own docs warn that eagerly importing a model that
 touches CUDA yields `Cannot re-initialize CUDA in forked subprocess`.
 
-So `register()` does two cheap things: a pure-string version classification that imports
-nothing, and `ModelRegistry.register_model(arch, "module:class")`. The string form makes
-vLLM store a `_LazyRegisteredModel` and import it later, in the process that will
-actually build the model. `tests/test_registration.py::test_registration_is_lazy_and_does_not_import_the_model`
-asserts `vllm_gptneox_plugin.gpt_neox` is absent from `sys.modules` afterwards.
+So `register()` does one thing: `ModelRegistry.register_model(arch, "module:class")`. The
+string form makes vLLM store a `_LazyRegisteredModel` and import it later, in the process
+that will actually build the model. `test_register_does_not_import_the_model` asserts
+`vllm_gptneox_plugin.gpt_neox` is absent from `sys.modules` afterwards.
+
+`__init__.py` also imports only stdlib, and that is load-bearing for a second reason:
+`load_plugins_by_group` wraps the entry-point import in a bare `except Exception` and only
+logs, so a module that fails to import is skipped **silently** — after which vLLM resolves
+the architecture through its Transformers backend and serves a different, slower model with
+no error at all.
 
 ## Why the plugin stands down by default
 
@@ -97,9 +114,11 @@ different story — a patch series against a pinned upstream, most likely.
 - **Unreleased vLLM cannot be a dependency.** PyPI carries 93 `vllm` releases and zero
   with `rc`, `dev`, or a local segment — vLLM's release CI excludes them on purpose.
   Depending on a specific unsubmitted build is only expressible out of band, via
-  `https://wheels.vllm.ai/<sha>`. `VERIFIED_BUILDS` records those SHAs because pip
-  cannot.
-- **The probe cannot see signature changes.** See the table above.
+  `https://wheels.vllm.ai/<sha>` — so "which nightly did this work on" can only ever be a
+  note in `TESTED_VLLM` and a CI log, never something pip enforces.
+- **Nothing here catches a signature change that still imports.** `get_rope` losing a
+  keyword argument imports fine and fails at runtime. Only the `weights` tests catch that,
+  which is why the pinned CI job runs them and the nightly job cannot.
 - **No test harness to borrow.** vLLM's wheel ships no `tests/`, no `vllm.testing`, and
   no `pytest11` plugin, so every plugin repo writes its own. The tests here are
   deliberately small enough to copy wholesale into the next model's repo.

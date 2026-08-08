@@ -56,9 +56,6 @@ jobs:
       - name: install plugin
         run: uv pip install -e '.[test]'
 
-      - name: selfcheck (must be a verified build)
-        run: .venv/bin/python -m vllm_gptneox_plugin.selfcheck --strict
-
       - name: full suite, including real generation
         run: .venv/bin/python -m pytest -q
 
@@ -107,13 +104,11 @@ jobs:
           .venv/bin/python -c "import vllm; print('vLLM under test:', vllm.__version__)" \
             >> "$GITHUB_STEP_SUMMARY"
 
-      # Not --strict: being newer than VERIFIED_BUILDS is expected here and is not a
-      # failure. A missing symbol is. That distinction is what keeps this signal worth
-      # reading instead of permanently red.
-      - name: API surface probe
-        run: .venv/bin/python -m vllm_gptneox_plugin.selfcheck | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: fast tests
+      # The fast tests are the drift detector: they import the model against today's main,
+      # so a moved symbol fails here the morning after it lands. The weights tests are
+      # skipped — this leg installs the CUDA nightly (there is no Linux CPU nightly wheel)
+      # with CPU torch, which imports fine but cannot generate.
+      - name: fast tests against vLLM main
         run: .venv/bin/python -m pytest -q -m "not weights"
 
       - name: file an issue if upstream broke us

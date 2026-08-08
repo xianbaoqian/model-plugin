@@ -13,96 +13,91 @@ uv pip install -e '.[test]'
 sudo apt-get install -y libnuma1 g++ python3-dev   # Debian/Ubuntu; see README for why
 ```
 
-**You do not have to install this to run it.** `pip install -e .` is convenient but it is
-still an install — it writes `.dist-info` so the entry point becomes visible. For a plain
-checkout, skip packaging entirely:
+**You do not have to install this to run it.** `pip install -e .` is convenient but still
+an install — it writes `.dist-info`, which is what makes the entry point visible. For a
+plain checkout, skip packaging (see README §"Running it before there is a wheel"):
 
 ```bash
-PYTHONPATH=src python -m pytest -q -m "not weights"   # unit tests need no entry point
-PYTHONPATH=src python -c "...LLM(..., model_class_overrides={'GPTNeoXForCausalLM': 'vllm_gptneox_plugin.model:GPTNeoXForCausalLM'})"
+PYTHONPATH=src python -m pytest -q -m "not weights"
 ```
 
-See README §"Running it before there is a wheel". Note that a stale `src/*.egg-info` left
-by a previous editable install *also* makes the entry point resolve from source — so if you
-are testing the no-install path, remove it first or you will fool yourself, as I did.
+A stale `src/*.egg-info` from a previous editable install *also* makes the entry point
+resolve from source, so delete it before testing the no-install path or you will fool
+yourself, as I did.
 
 **Run everything through `.venv/bin/python`, never `uv run`.** In a directory with a
-`pyproject.toml`, `uv run` re-syncs from that file and silently replaces the pinned
-`vllm==0.26.0+cpu` wheel with PyPI's CUDA build, after which nothing generates. This is
-worth internalising rather than working around: the whole version-lock story in
-`_compat.py` can be undone by the package manager, without a warning, in one command.
+`pyproject.toml`, `uv run` re-syncs from it and silently replaces the pinned
+`vllm==0.26.0+cpu` wheel with PyPI's CUDA build, after which nothing generates.
 
 ## Test
 
 ```bash
-pytest -m "not weights"   # ~40 s, no downloads — what nightly CI runs
-pytest                    # adds real generation on EleutherAI/pythia-70m (~95 s)
+pytest -q -m "not weights"   # ~60 s, no downloads — what nightly CI runs
+pytest -q                    # adds real generation on EleutherAI/pythia-70m
 ```
 
-Both were green at the time of writing: 14 passed for the fast set, 2 passed for
-`weights`, against `vllm==0.26.0+cpu` on aarch64 Linux.
+Ten tests. Each one corresponds to a failure that was actually observed, not a
+hypothetical; if you add one, hold it to that bar.
 
 ## The routine that keeps this repo alive
 
-vLLM ships a minor release roughly every 14 days and its model-facing internals are not
-a public API. The job is not to write code; it is to notice breakage early and re-extract.
+vLLM ships a minor release roughly every 14 days and its model-facing internals are not a
+public API. The job is not writing code — it is noticing breakage early and re-extracting.
 
-**When nightly CI goes red** (it will), it means upstream moved a symbol the model
-imports:
-
-```bash
-# 1. see what moved
-python -m vllm_gptneox_plugin.selfcheck
-
-# 2. re-extract against the newer vLLM
-python tools/extract_from_vllm.py --vllm-ref main
-
-# 3. refresh the probe list if the imports changed
-python tools/extract_from_vllm.py --vllm-ref main --print-api
-#    paste into REQUIRED_VLLM_API in src/vllm_gptneox_plugin/_compat.py
-#    tests/test_api_surface.py fails if you skip this
-
-# 4. prove it still works, then record the build
-pytest
-python -m vllm_gptneox_plugin.selfcheck --record
-#    paste the VerifiedBuild(...) line into VERIFIED_BUILDS in _compat.py
-```
-
-**When a new vLLM release lands**, do the same with `--vllm-ref vX.Y.Z`, and bump
-`PINNED_VLLM` in `.github/workflows/ci.yml` to match the newest verified build.
-
-## Recording an unreleased build
-
-`--record` reads the version string, so for a nightly it can only see the short SHA that
-setuptools-scm embeds (`0.26.1rc1.dev457+gc810e5ee9` → `c810e5ee9`). `wheels.vllm.ai`
-wants the full 40-char SHA, and `test_verified_builds_table_is_well_formed` enforces it:
+**When nightly CI goes red**, upstream moved something the model imports:
 
 ```bash
-git -C /path/to/vllm rev-parse c810e5ee9
-python -m vllm_gptneox_plugin.selfcheck --record --commit <full-sha>
+python tools/extract_from_vllm.py --vllm-ref main       # re-extract
+pytest                                                  # prove it still works
 ```
+
+Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` and `PINNED_VLLM` in
+`.github/workflows/ci.yml` to the version you just went green on.
+
+**When a new vLLM release lands**, same thing with `--vllm-ref vX.Y.Z`.
 
 ## Rules for this repo
 
-- **`gpt_neox.py` is not editable.** It must stay byte-identical to upstream apart from
-  the two import rewrites; `tools/extract_from_vllm.py --check` enforces it in CI. To
-  change model behaviour, change it upstream and re-extract.
-- **`REQUIRED_VLLM_API` is not hand-maintained.** Generate it with `--print-api`.
-- **`VERIFIED_BUILDS` is append-only**, and only after a green `pytest`. A row that was
-  never tested makes the version lock lie, which is worse than having no lock.
-- **Nothing new gets imported from vLLM without a reason.** Every symbol added there is
-  another thing that can move underneath us.
+- **`gpt_neox.py` is not editable.** It must stay byte-identical to upstream apart from the
+  two import rewrites; `tools/extract_from_vllm.py --check` enforces it in CI, and
+  `pyproject.toml` excludes it from ruff — `ruff check --fix` re-sorted its imports once
+  and broke the property immediately. To change model behaviour, change it upstream and
+  re-extract.
+- **No `VLLM_`-prefixed environment variables.** `vllm/envs.py::validate_environ` flags
+  every unknown one; there is a test.
+- **Nothing new gets imported from vLLM without a reason.** Every symbol added is another
+  thing that can move underneath us.
+- **`__init__.py` imports only stdlib.** If it ever raises, vLLM skips the plugin silently
+  and serves the model through its Transformers backend instead — no error, wrong model.
 
 ## Using this repo as a template for another model
 
-The plugin machinery is model-agnostic; only four things are model-specific.
+The machinery is model-agnostic; four things are model-specific.
 
-1. Pick a model whose file imports no sibling model file — 64% of vLLM's model files
-   qualify, and `from .llama import ...` means it does not.
+1. Pick a model whose file imports no sibling model file — 64% of vLLM's flat-tier model
+   files qualify, and `from .llama import ...` means it does not. For a model under
+   `vllm/models/<name>/` the whole directory lifts out, but you must give it **its own
+   torch operator namespace** via `direct_register_custom_op(target_lib=…)`, or
+   `torch.library` will raise on the duplicate `vllm::` op.
 2. `python tools/extract_from_vllm.py --vllm-ref vX.Y.Z --upstream-path vllm/model_executor/models/<model>.py --out src/<pkg>/<model>.py`
-3. Update `MODEL_ARCHITECTURES` and `REQUIRED_VLLM_API` in `_compat.py`, and the entry
-   point in `pyproject.toml`.
-4. Point `tests/test_generate.py` at the checkpoint vLLM's own `tests/models/registry.py`
-   names for that architecture — it is the one upstream tests against.
+3. Update `ARCHITECTURE` / `MODEL_TARGET` in `__init__.py` and the entry point in
+   `pyproject.toml`.
+4. Point the generation test at the checkpoint vLLM's own `tests/models/registry.py` names
+   for that architecture — it is the one upstream tests against.
 
-The tests are written to be copied. They assert on the plugin contract, not on GPT-NeoX.
+## What was deliberately left out
+
+An earlier version carried a 302-line `_compat.py`: a hand-maintained table of the 21
+vLLM symbols the model imports, a probe that imported them one at a time, a
+`VERIFIED_BUILDS` table, and a `selfcheck` CLI. It was removed, and it is worth knowing why
+before reintroducing it.
+
+The probe was a reimplementation of the `import` statement, kept in sync with the real
+imports by a test — and it reported "all 21 symbols present" during a run where the wrong
+wheel was installed and nothing could generate. It verified that names resolve, which was
+never the thing at risk. `VERIFIED_BUILDS` was structurally stuck at one row, because the
+rule that governed it ("record only after a green pytest") cannot be met by the nightly leg,
+which cannot generate. And most bugs that apparatus caught were bugs *in* that apparatus.
+
+What replaced all of it: the pip pin (which is the version lock), one `TESTED_VLLM` string
+used to make the import error actionable, and tests that run the model.

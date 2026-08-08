@@ -1,44 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Import shim that turns an upstream refactor into a legible error.
+"""Import shim: turn an upstream refactor into an error that says what to do.
 
-`register()` hands vLLM the string `"vllm_gptneox_plugin.model:GPTNeoXForCausalLM"`,
-so this module is imported lazily, deep inside engine startup, in the process that
-builds the model. That is exactly where a vLLM refactor surfaces — and where the raw
-traceback is least useful:
+`register()` hands vLLM the string `"vllm_gptneox_plugin.model:GPTNeoXForCausalLM"`, so
+this module is imported lazily, deep inside engine startup. That is where a vLLM refactor
+surfaces, and where the raw traceback is least useful:
 
     ImportError: cannot import name 'Attention' from 'vllm.attention'
 
-which tells the user nothing about *why*, and looks like their installation is broken.
-It is not: `vllm/attention/` was deleted upstream in #32064 and the symbol moved to
-`vllm.model_executor.layers.attention`. Catching that here and re-raising with the
-probe result names the actual cause and the two ways out.
+Python has already done the hard part — it named the symbol and the module. What it cannot
+know is that `vllm/attention/` was deleted upstream in #32064 and this copy of the model
+predates that. Adding that sentence is the entire job of this file.
+
+An earlier version of this plugin kept a hand-maintained table of the 21 symbols the model
+imports and probed them one by one. That was a reimplementation of the `import` statement,
+kept in sync with the real imports by a test — and it reported "all 21 symbols present"
+during a run where the wrong wheel was installed and nothing could generate. The exception
+object is a better oracle than a list that restates it.
 """
 
 from __future__ import annotations
 
-from ._compat import force_enabled, probe_api_surface, render_report
+from . import TESTED_VLLM
 
 __all__ = ["GPTNeoXForCausalLM"]
 
+
+def _installed_vllm() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("vllm")
+    except PackageNotFoundError:
+        return "<not installed>"
+
+
 try:
     from .gpt_neox import GPTNeoXForCausalLM
-except Exception as exc:
-    report = probe_api_surface()
-    if report.api_ok and not force_enabled():
-        # Every symbol resolves, so this is not version drift. Do not editorialise
-        # over a real bug — let the original traceback through untouched.
-        raise
-    diagnosis = render_report(report)
-    if force_enabled():
-        import logging
-
-        logging.getLogger(__name__).error(
-            "vllm-gptneox-plugin failed to import but GPTNEOX_PLUGIN_FORCE is "
-            "set; re-raising anyway because there is no working model to fall back "
-            "on.\n%s",
-            diagnosis,
-        )
+except ImportError as exc:
     raise ImportError(
-        f"vllm-gptneox-plugin could not load its model against the installed vLLM.\n\n"
-        f"{diagnosis}\n\noriginal error: {type(exc).__name__}: {exc}"
+        f"vllm-gptneox-plugin could not import its model against vLLM "
+        f"{_installed_vllm()}.\n\n"
+        f"  {type(exc).__name__}: {exc}\n\n"
+        f"This is most likely an upstream refactor, not a broken install: the model file "
+        f"is a verbatim copy of vLLM's own, and vLLM moves symbols between releases "
+        f"without deprecating them. Last version whose tests were green here: "
+        f"{TESTED_VLLM}. Either install that version, or re-extract the model against "
+        f"the newer one:\n"
+        f"    python tools/extract_from_vllm.py --vllm-ref <tag-or-sha>"
     ) from exc
