@@ -20,22 +20,15 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-# `vllm` is intentionally NOT capped here.
-#
-# An `==` cap makes the plugin uninstallable next to any other plugin, and it would be
-# stale within two weeks regardless: vLLM shipped 7 minor releases in the 101 days to
-# 2026-08-07. A cap also buys nothing, because the breakages that matter are symbol
-# moves inside a satisfied range. The floor is the oldest build in VERIFIED_BUILDS;
-# everything above it is checked at runtime by the API probe in `_compat.py`, which
-# fails loudly and legibly rather than at a random point in engine startup.
-#
-# `packaging` is declared explicitly rather than leaned on as a transitive of vLLM —
-# vLLM does not declare it in its own dependency metadata, so relying on it being
-# present would be an invisible dependency.
-dependencies = ["vllm>=0.26.0", "packaging>=23.0"]
+# `vllm` is a floor, not a cap. An `==` pin takes the version choice away from the
+# operator, who may want a newer vLLM for an unrelated fix, and it would be stale within
+# two weeks anyway (7 minor releases in the 101 days to 2026-08-07). Capping buys nothing
+# because the breakages that matter land *inside* a satisfied range; what catches those is
+# the guarded import in model.py and CI running the real tests against vLLM main.
+dependencies = ["vllm>=0.26.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-timeout>=2.3"]
+test = ["pytest>=8.0"]
 
 [project.urls]
 Homepage = "https://github.com/vllm-project/vllm-gptneox-plugin"
@@ -63,3 +56,8 @@ line-length = 88
 # `ruff check --fix` re-sorted its imports once and broke that property immediately.
 # To change this file, re-extract it — never edit or format it in place.
 extend-exclude = ["src/vllm_gptneox_plugin/gpt_neox.py"]
+# Honour that exclusion even when the file is named explicitly on the command line —
+# which is exactly how pre-commit and editor-on-save invoke ruff. Without this,
+# `ruff check --fix src/vllm_gptneox_plugin/gpt_neox.py` re-sorts its imports and
+# breaks byte-identity with upstream.
+force-exclude = true

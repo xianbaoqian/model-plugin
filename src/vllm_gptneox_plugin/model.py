@@ -36,7 +36,11 @@ def _installed_vllm() -> str:
 
 try:
     from .gpt_neox import GPTNeoXForCausalLM
-except ImportError as exc:
+except Exception as exc:  # diagnosing, then re-raising with the original as cause
+    # Not just ImportError. The model file runs upstream machinery at import time —
+    # `@support_torch_compile` decorates a class, and the class bodies subclass vLLM
+    # types — so a changed decorator signature or base class surfaces as TypeError or
+    # AttributeError at class-creation time, not as a failed import.
     raise ImportError(
         f"vllm-gptneox-plugin could not import its model against vLLM "
         f"{_installed_vllm()}.\n\n"

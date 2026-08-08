@@ -27,13 +27,18 @@ import pytest
 import vllm_gptneox_plugin as plugin
 
 ARCH = plugin.ARCHITECTURE
-MODEL_MODULE = "vllm_gptneox_plugin.model"
+# The registered target is the package, not model.py — see __init__.py note (3) on
+# vLLM's model-info cache hashing the whole package only for an __init__.py target.
+MODEL_MODULE = "vllm_gptneox_plugin"
 SRC_ROOT = Path(plugin.__file__).parent
 
 
 def run(body: str, env: dict[str, str] | None = None, timeout: int = 600) -> str:
     """Run `body` in a fresh interpreter; return stdout, or fail with stderr."""
-    full = {**os.environ, "VLLM_LOGGING_LEVEL": "ERROR", **(env or {})}
+    # Drop the plugin's own knob from the ambient environment: a maintainer who has
+    # exported it (it is the documented override) would otherwise get a red suite.
+    base = {k: v for k, v in os.environ.items() if k != plugin.OVERRIDE_ENV}
+    full = {**base, "VLLM_LOGGING_LEVEL": "ERROR", **(env or {})}
     proc = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(body)],
         capture_output=True,
@@ -72,8 +77,15 @@ def test_register_does_not_import_the_model():
     a model that touches CUDA before a fork gives `Cannot re-initialize CUDA`."""
     out = run(
         """
-        import sys, vllm_gptneox_plugin
+        import sys
+        from vllm import ModelRegistry
+        import vllm_gptneox_plugin
+
+        # Force the registering branch: while vLLM still ships the arch, register()
+        # stands down and never calls register_model, which made this test vacuous.
+        ModelRegistry.models.pop("GPTNeoXForCausalLM", None)
         vllm_gptneox_plugin.register()
+        assert "GPTNeoXForCausalLM" in ModelRegistry.get_supported_archs(), "did not register"
         print("MODEL_IMPORTED", "vllm_gptneox_plugin.gpt_neox" in sys.modules)
         """
     )
@@ -156,6 +168,21 @@ def test_override_env_hands_the_arch_to_the_plugin():
     assert f"RESOLVED {MODEL_MODULE}" in out, out
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("1", True), ("true", True), ("TRUE", True), ("yes", True), ("on", True),
+        ("", False), ("0", False), ("false", False),
+        # The ones the obvious `not in ("", "0", "false")` got wrong: all of these used
+        # to mean *override*, silently handing the arch to the plugin.
+        ("False", False), ("FALSE", False), ("no", False), ("off", False), (" ", False),
+    ],
+)
+def test_override_env_is_an_allowlist_not_a_denylist(monkeypatch, value, expected):
+    monkeypatch.setenv(plugin.OVERRIDE_ENV, value)
+    assert plugin._override_requested() is expected
+
+
 def test_fully_replaces_in_tree_support_once_vllm_drops_it():
     """The end state this exists for, simulated by deleting the arch before plugins load —
     which is what upstream removal leaves behind. Also covers re-entrancy."""
@@ -167,6 +194,9 @@ def test_fully_replaces_in_tree_support_once_vllm_drops_it():
         for _ in range(3):
             vllm_gptneox_plugin.register()
         cls = ModelRegistry._try_load_model_cls("{ARCH}")
+        # _try_load_model_cls catches everything and returns None; say so plainly rather
+        # than dying on AttributeError and hiding the real cause in the log.
+        assert cls is not None, "resolution returned None — see the ERROR log above"
         print("CLASS", cls.__module__, cls.__name__)
         """
     )

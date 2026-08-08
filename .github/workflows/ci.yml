@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
 
 env:
-  # Keep in lockstep with the newest entry in VERIFIED_BUILDS (_compat.py).
+  # Keep in lockstep with TESTED_VLLM in src/vllm_gptneox_plugin/__init__.py.
   PINNED_VLLM: "0.26.0"
 
 jobs:
@@ -87,8 +87,8 @@ jobs:
 
       # There is currently no Linux CPU nightly wheel — https://wheels.vllm.ai/nightly/cpu
       # publishes only a macOS arm64 build. The manylinux CUDA nightly installs fine on a
-      # CPU runner with CPU torch; `vllm._C` is absent and vLLM tolerates that. Imports
-      # are all the API probe needs, so no GPU is required to detect a refactor.
+      # CPU runner with CPU torch; `vllm._C` is absent and vLLM tolerates that. Importing
+      # the model is all the fast tests need, so no GPU is required to see a refactor.
       - name: install vLLM nightly with CPU torch
         run: |
           uv venv --python 3.12
@@ -126,7 +126,7 @@ jobs:
               `/actions/runs/${context.runId}\n\n` +
               `Likely an upstream refactor moved a symbol the model imports. ` +
               `Re-extract with \`python tools/extract_from_vllm.py --vllm-ref main\`, ` +
-              `refresh \`REQUIRED_VLLM_API\`, then record the build.`;
+              `then bump TESTED_VLLM and PINNED_VLLM to the version you went green on.`;
             if (open.length) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo,

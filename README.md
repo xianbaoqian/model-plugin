@@ -201,7 +201,10 @@ tests/
   test_plugin.py  the contract, then real generation on EleutherAI/pythia-70m
 ```
 
-Under 200 lines that are mine; the rest is upstream's model and its licence.
+The plugin itself is **113 lines** (`__init__.py` + `model.py`). `gpt_neox.py` is
+upstream's 330 lines, unmodified. The remaining ~480 are the extraction tool and the tests
+— i.e. the machinery for keeping the copy honest costs four times the integration it
+protects, which is the honest shape of out-of-tree model ownership.
 
 ## License
 
