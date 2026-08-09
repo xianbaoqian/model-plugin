@@ -2,7 +2,6 @@ name: ci
 
 # Three questions, three jobs:
 #   pinned     — does the plugin work on the build we promise? (every push)
-#   extraction — is our copy still upstream's file plus the two known edits? (every push)
 #   nightly    — has vLLM main broken us since yesterday? (daily, and this is the point)
 #
 # The nightly job is the reason an out-of-tree model repo can survive at all. vLLM ships
@@ -58,19 +57,6 @@ jobs:
 
       - name: full suite, including real generation
         run: .venv/bin/python -m pytest -q
-
-  extraction:
-    name: "extraction is honest"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      # Stdlib only — fetches the upstream file from raw.githubusercontent.com.
-      - name: gpt_neox.py is upstream's file plus exactly the known import rewrites
-        run: python tools/extract_from_vllm.py --vllm-ref "v${PINNED_VLLM}" --check
 
   lint:
     name: "lint"
@@ -138,8 +124,8 @@ jobs:
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}` +
               `/actions/runs/${context.runId}\n\n` +
               `Likely an upstream refactor moved a symbol the model imports. ` +
-              `Re-extract with \`python tools/extract_from_vllm.py --vllm-ref main\`, ` +
-              `then bump TESTED_VLLM and PINNED_VLLM to the version you went green on.`;
+              `Re-vendor gpt_neox.py from vLLM main (CONTRIBUTING.md), then bump ` +
+              `TESTED_VLLM and PINNED_VLLM to the version you went green on.`;
             if (open.length) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo,

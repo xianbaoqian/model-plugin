@@ -70,11 +70,15 @@ longer exists.
 vLLM ships a minor release roughly every 14 days and its model-facing internals are not a
 public API. The job is not writing code — it is noticing breakage early and re-extracting.
 
-**When nightly CI goes red**, upstream moved something the model imports:
+**When nightly CI goes red**, upstream moved something the model imports. Re-vendor:
 
 ```bash
-python tools/extract_from_vllm.py --vllm-ref main       # re-extract
-pytest                                                  # prove it still works
+REF=main   # or vX.Y.Z
+curl -sL "https://raw.githubusercontent.com/vllm-project/vllm/$REF/vllm/model_executor/models/gpt_neox.py" \
+  | sed -E 's/^from \.(interfaces|utils) import/from vllm.model_executor.models.\1 import/' \
+  > src/vllm_gptneox_plugin/gpt_neox.py
+# restore the VENDORED FROM banner at the top, update its ref, then:
+pytest
 ```
 
 Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` and `PINNED_VLLM` in
@@ -84,11 +88,11 @@ Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` and `PINNED_VLL
 
 ## Rules for this repo
 
-- **`gpt_neox.py` is not editable.** It must stay byte-identical to upstream apart from the
-  two import rewrites; `tools/extract_from_vllm.py --check` enforces it in CI, and
-  `pyproject.toml` excludes it from ruff — `ruff check --fix` re-sorted its imports once
-  and broke the property immediately. To change model behaviour, change it upstream and
-  re-extract.
+- **`gpt_neox.py` is not editable.** It is upstream's file plus two import rewrites. Keep
+  it that way so every diff against upstream is signal and re-vendoring stays a copy rather
+  than a merge. `pyproject.toml` excludes it from ruff — `ruff check --fix` re-sorted its
+  imports once and made the diff noisy. A patch applied here is silently dropped by the
+  next re-vendor; change it upstream instead.
 - **No `VLLM_`-prefixed environment variables.** `vllm/envs.py::validate_environ` flags
   every unknown one; there is a test.
 - **Nothing new gets imported from vLLM without a reason.** Every symbol added is another
@@ -108,7 +112,8 @@ The machinery is model-agnostic; four things are model-specific.
    `vllm/models/<name>/` the whole directory lifts out, but you must give it **its own
    torch operator namespace** via `direct_register_custom_op(target_lib=…)`, or
    `torch.library` will raise on the duplicate `vllm::` op.
-2. `python tools/extract_from_vllm.py --vllm-ref vX.Y.Z --upstream-path vllm/model_executor/models/<model>.py --out src/<pkg>/<model>.py`
+2. Vendor it: `curl` the file at the tag, rewrite its `from .x import` lines to
+   `from vllm.model_executor.models.x import`, add a banner recording the ref.
 3. Update `ARCHITECTURE` / `MODEL_TARGET` in `__init__.py` and the entry point in
    `pyproject.toml`.
 4. Point the generation test at the checkpoint vLLM's own `tests/models/registry.py` names

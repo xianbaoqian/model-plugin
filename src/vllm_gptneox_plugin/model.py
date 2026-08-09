@@ -48,7 +48,6 @@ except Exception as exc:  # diagnosing, then re-raising with the original as cau
         f"This is most likely an upstream refactor, not a broken install: the model file "
         f"is a verbatim copy of vLLM's own, and vLLM moves symbols between releases "
         f"without deprecating them. Last version whose tests were green here: "
-        f"{TESTED_VLLM}. Either install that version, or re-extract the model against "
-        f"the newer one:\n"
-        f"    python tools/extract_from_vllm.py --vllm-ref <tag-or-sha>"
+        f"{TESTED_VLLM}. Either install that version, or re-vendor the model from the "
+        f"newer one — see CONTRIBUTING.md \u00a7'Re-vendoring the model'."
     ) from exc

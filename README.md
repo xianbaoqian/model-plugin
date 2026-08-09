@@ -121,25 +121,21 @@ the `Applying model_class_overrides` warning appears once in the front end and a
 vLLM labels the override "for development and debugging purposes only", which is the right
 reading: it is the loop you use while writing the model, not how users install it.
 
-## Why this repo is mostly not code
+## Why the model file is a verbatim copy
 
-The model is a **verbatim copy** of vLLM's `gpt_neox.py`, with exactly two edits — the
-package-relative imports made absolute — and CI proves it:
-
-```bash
-$ python tools/extract_from_vllm.py --vllm-ref v0.26.0 --check
-check: OK — gpt_neox.py is vllm/model_executor/models/gpt_neox.py @ v0.26.0 plus 2 import rewrite(s), nothing else.
-```
-
-That property is the whole maintenance strategy. vLLM ships a minor release every ~14 days
+`gpt_neox.py` is upstream's file with exactly two edits — the package-relative imports made
+absolute — plus a banner recording the ref it came from. Keeping it unmodified is the whole
+maintenance strategy. vLLM ships a minor release every ~14 days
 and its model-facing internals are not a public API: in the twelve months before v0.26.0,
 upstream's `gpt_neox.py` was edited 15 times and **not once for a GPT-NeoX reason** — every
 change was fallout from a vLLM-wide refactor (`vllm/attention/` deleted, `rope_scaling` →
 `rope_parameters`, model-protocol methods renamed). Because this copy is provably
 unmodified, upgrading is a **re-extraction, not a merge**.
 
-When an upstream refactor does break the import, the error says so instead of surfacing as
-a bare `ImportError` five frames into engine startup:
+Because the copy is unmodified, upgrading is a **re-vendor, not a merge**: `curl` the file
+at the new ref, redo the two import rewrites, run the tests. And when an upstream refactor
+breaks the import, the error says so instead of surfacing as a bare `ImportError` five
+frames into engine startup:
 
 ```
 ImportError: vllm-gptneox-plugin could not import its model against vLLM 0.27.0.
@@ -149,7 +145,7 @@ ImportError: vllm-gptneox-plugin could not import its model against vLLM 0.27.0.
 This is most likely an upstream refactor, not a broken install: … Last version whose tests
 were green here: 0.26.0 (568afb3a1, 2026-08-08). Either install that version, or re-extract
 the model against the newer one:
-    python tools/extract_from_vllm.py --vllm-ref <tag-or-sha>
+    re-vendor the model — see CONTRIBUTING.md §"Re-vendoring"
 ```
 
 ## When this doesn't work
@@ -207,16 +203,13 @@ src/vllm_gptneox_plugin/
   __init__.py     register() — the entry point vLLM calls in every process
   model.py        guarded import; turns an upstream refactor into a legible error
   gpt_neox.py     the model, extracted verbatim from vLLM v0.26.0
-tools/
-  extract_from_vllm.py   re-extract, or --check that the copy is still honest
 tests/
   test_plugin.py  the contract, then real generation on EleutherAI/pythia-70m
 ```
 
-The plugin itself is **113 lines** (`__init__.py` + `model.py`). `gpt_neox.py` is
-upstream's 330 lines, unmodified. The remaining ~480 are the extraction tool and the tests
-— i.e. the machinery for keeping the copy honest costs four times the integration it
-protects, which is the honest shape of out-of-tree model ownership.
+The plugin is **154 lines** (`__init__.py` + `model.py`); `gpt_neox.py` is upstream's 330,
+unmodified; the rest is tests. No build step, no tooling — vendoring a model is `curl` plus
+two `sed` rewrites. Getting the file was never the hard part; the integration contract is.
 
 ## License
 

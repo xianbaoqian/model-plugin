@@ -262,7 +262,7 @@ def test_upstream_drift_produces_an_actionable_error():
     )
     assert "NO_ERROR" not in out, out
     assert "upstream refactor" in out, out
-    assert "extract_from_vllm.py" in out, out
+    assert "re-vendor" in out.lower(), out
     assert plugin.TESTED_VLLM in out, out
 
 

@@ -52,9 +52,8 @@ markers = [
 [tool.ruff]
 line-length = 88
 # gpt_neox.py is upstream's file, byte-identical apart from two import rewrites, and
-# `tools/extract_from_vllm.py --check` proves it in CI. A formatter must never touch it:
-# `ruff check --fix` re-sorted its imports once and broke that property immediately.
-# To change this file, re-extract it — never edit or format it in place.
+# so a formatter must not touch it: `ruff check --fix` re-sorted its imports once, which
+# turns every future diff against upstream into noise. Re-vendor it, never format it.
 extend-exclude = ["src/vllm_gptneox_plugin/gpt_neox.py"]
 # Honour that exclusion even when the file is named explicitly on the command line —
 # which is exactly how pre-commit and editor-on-save invoke ruff. Without this,
