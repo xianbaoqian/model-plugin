@@ -36,8 +36,28 @@ pytest -q -m "not weights"   # ~60 s, no downloads — what nightly CI runs
 pytest -q                    # adds real generation on EleutherAI/pythia-70m
 ```
 
-Ten tests. Each one corresponds to a failure that was actually observed, not a
-hypothetical; if you add one, hold it to that bar.
+Each test corresponds to a failure that was actually observed, not a hypothetical; if you
+add one, hold it to that bar.
+
+The suite runs against a **private, empty vLLM cache** (session fixture
+`_isolated_vllm_cache`), because vLLM memoises `_ModelInfo` to
+`$VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json` and a stale entry can let a test pass
+against a model it is not actually loading. You do not have to remember this — but before
+believing any *manual* result, start from a clean slate:
+
+```bash
+rm -rf ~/.cache/vllm                                       # vLLM model-info cache
+find . -name __pycache__ -type d -prune -exec rm -rf {} +
+find . -name '*.egg-info' -type d -prune -exec rm -rf {} + # also masks the no-install path
+rm -rf .pytest_cache
+```
+
+Two of those bit this repo for real. A stale `*.egg-info` made the "works from pure source"
+check pass when it should have failed — `importlib.metadata` reads `.egg-info` as
+distribution metadata, so the entry point resolved from a build artefact. And renaming the
+registered target from `vllm_gptneox_plugin.model` to `vllm_gptneox_plugin` orphaned a
+`vllm_gptneox_plugin-model-*.json` cache entry that sat there describing a target that no
+longer exists.
 
 ## The routine that keeps this repo alive
 

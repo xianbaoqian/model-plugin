@@ -33,6 +33,29 @@ MODEL_MODULE = "vllm_gptneox_plugin"
 SRC_ROOT = Path(plugin.__file__).parent
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_vllm_cache(tmp_path_factory):
+    """Give the whole session a private, empty vLLM cache.
+
+    vLLM memoises `_ModelInfo` to `$VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json`,
+    keyed on a hash of the target module (registry.py:912). That hash covers this whole
+    package, so a re-extracted `gpt_neox.py` does invalidate it — but only because the
+    registered target is the package. Any future change back to a per-file target, or a
+    cache entry orphaned by renaming the target, would let a test pass against a model it
+    is not actually loading. Cheapest way to never think about it again: start cold.
+
+    Subprocesses inherit this through `run()`, which copies `os.environ`.
+    """
+    root = tmp_path_factory.mktemp("vllm-cache")
+    previous = os.environ.get("VLLM_CACHE_ROOT")
+    os.environ["VLLM_CACHE_ROOT"] = str(root)
+    yield
+    if previous is None:
+        os.environ.pop("VLLM_CACHE_ROOT", None)
+    else:
+        os.environ["VLLM_CACHE_ROOT"] = previous
+
+
 def run(body: str, env: dict[str, str] | None = None, timeout: int = 600) -> str:
     """Run `body` in a fresh interpreter; return stdout, or fail with stderr."""
     # Drop the plugin's own knob from the ambient environment: a maintainer who has
