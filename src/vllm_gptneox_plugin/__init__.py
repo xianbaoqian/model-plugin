@@ -10,9 +10,10 @@ Three properties of this module are load-bearing, and all three are about what i
 
 1. **It imports nothing from vLLM or torch at module level.** `load_plugins_by_group`
    wraps the entry-point import in a bare `except Exception` and only logs, so a module
-   that fails to import is skipped silently — after which vLLM resolves the architecture
-   through its Transformers backend and serves a *different, slower model with no error*
-   (measured: `Resolved architecture: TransformersForCausalLM`).
+   that fails to import is skipped without raising — an 18-line traceback goes to the log
+   and startup continues, after which vLLM resolves the architecture through its
+   Transformers backend and serves a *different, slower model* while nothing downstream
+   fails (measured: `Resolved architecture: TransformersForCausalLM`).
 
 2. **It hands the registry a `"module:class"` string, not a class.** vLLM stores it as a
    `_LazyRegisteredModel` and imports it later, in the process that builds the model.
@@ -83,7 +84,10 @@ def register() -> None:
     """Entry point for `vllm.plugins.load_general_plugins()`. Must be re-entrant."""
     from vllm import ModelRegistry
 
-    if ARCHITECTURE in ModelRegistry.get_supported_archs() and not _override_requested():
+    if (
+        ARCHITECTURE in ModelRegistry.get_supported_archs()
+        and not _override_requested()
+    ):
         logger.info(
             "vllm-gptneox-plugin: %s is already supported in tree; standing down. "
             "Set %s=1 to override.",

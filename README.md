@@ -9,31 +9,35 @@ fork, no `trust_remote_code`.
 
 ## What you get
 
-Two pip installs, then vLLM resolves `GPTNeoXForCausalLM` out of this package instead of
-its own tree:
+`GPTNeoXForCausalLM` served from this package instead of vLLM's tree:
 
 ```
-$ python -c "
+$ GPTNEOX_PLUGIN_OVERRIDE=1 python -c "
 from vllm import LLM, SamplingParams
-llm = LLM(model='EleutherAI/pythia-70m', max_model_len=256, enforce_eager=True, dtype='float32')
+llm = LLM(model='EleutherAI/pythia-70m', max_model_len=256, enforce_eager=True,
+          dtype='float32', gpu_memory_utilization=0.5)
 print(llm.generate(['The capital of France is'], SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0].text)
 "
  the capital of the country, and the capital of the country
 ```
 
-That run is a 70M-parameter checkpoint on a CPU-only container. The same suite also passes
-on 4× NVIDIA GB300 (sm_103), including tensor parallelism.
+**Why `GPTNEOX_PLUGIN_OVERRIDE=1`?** vLLM 0.26.0 still ships GPT-NeoX in tree, so by
+default this plugin stands down and vLLM's own copy serves the model — installing it
+changes nothing until you ask, or until upstream drops the architecture. The override
+forces the plugin's copy so you can see it actually working. That run is a 70M checkpoint
+on CPU; the same suite also passes on 4× NVIDIA GB300 (sm_103), including at TP=2.
 
-## Install in 30 seconds
+## Install
 
-vLLM first, then the plugin:
+**Not on PyPI yet** — neither is vLLM's own `vllm-bart-plugin`, which is part of why the
+advertised "two pip installs" story for model plugins does not exist yet. For now:
 
 ```bash
 uv pip install 'vllm==0.26.0+cpu' \
   --extra-index-url https://wheels.vllm.ai/0.26.0/cpu \
   --index-strategy first-index --torch-backend cpu
 
-uv pip install vllm-gptneox-plugin
+git clone <this repo> && cd vllm-gptneox-plugin && uv pip install -e .
 ```
 
 On a GPU box, drop the CPU index and install the ordinary wheel — `pip install
@@ -63,13 +67,21 @@ generation dies with `RuntimeError: Device string must not be empty`. Use
 ## First successful use
 
 ```bash
-vllm serve EleutherAI/pythia-70m --max-model-len 256 --enforce-eager
+vllm serve EleutherAI/pythia-70m --max-model-len 256 --enforce-eager \
+  --gpu-memory-utilization 0.5
 ```
 
+On the CPU backend `--gpu-memory-utilization` controls the fraction of *CPU* memory
+reserved, despite the name. Without it: `ValueError: Available memory on node 0 … is less
+than desired CPU memory utilization (0.92, …)`.
+
 Nothing in that command mentions the plugin. vLLM finds it through the
-`vllm.general_plugins` entry point and loads it in every process it spawns. Check the
-startup log says `Resolved architecture: GPTNeoXForCausalLM` — see the first bullet under
-"When this doesn't work" for why that line matters.
+`vllm.general_plugins` entry point and loads it in every process it spawns.
+
+To confirm *which* implementation is serving, do **not** rely on
+`Resolved architecture: GPTNeoXForCausalLM` — that line prints identically whether the
+plugin or vLLM's in-tree copy is doing the work. Look for the plugin's own line instead:
+`vllm-gptneox-plugin: registered GPTNeoXForCausalLM -> …`, or its stand-down message.
 
 ## Running it before there is a wheel
 
@@ -84,16 +96,18 @@ You do not need them to develop, though. vLLM has a first-class escape hatch:
 PYTHONPATH=src python -c "
 from vllm import LLM, SamplingParams
 llm = LLM(model='EleutherAI/pythia-70m', max_model_len=256, enforce_eager=True,
+          gpu_memory_utilization=0.5,
           model_class_overrides={'GPTNeoXForCausalLM':
-                                 'vllm_gptneox_plugin.model:GPTNeoXForCausalLM'})
+                                 'vllm_gptneox_plugin:GPTNeoXForCausalLM'})
 print(llm.generate(['The capital of France is'],
                    SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0].text)"
 ```
 
 or on the server: `vllm serve … --model-class-overrides '{"GPTNeoXForCausalLM":
-"vllm_gptneox_plugin.model:GPTNeoXForCausalLM"}'`.
+"vllm_gptneox_plugin:GPTNeoXForCausalLM"}'`.
 
-That is `ModelConfig.model_class_overrides` (`vllm/config/model.py:307`), taking the same
+That is `ModelConfig.model_class_overrides` (`vllm/config/model.py`; line 287 in
+v0.26.0, 307 on main), taking the same
 `"module:class"` target as `ModelRegistry.register_model`. vLLM applies it at the single
 chokepoint every model resolve passes through, **including inside each worker** — verified:
 the `Applying model_class_overrides` warning appears once in the front end and again with a
@@ -140,10 +154,11 @@ the model against the newer one:
 
 ## When this doesn't work
 
-- **A silently-skipped plugin does not error — it gives you a different model.** If this
-  package failed to import, vLLM would log it and move on (its loader catches everything),
-  the architecture would never register, and vLLM would resolve `GPTNeoXForCausalLM`
-  through its Transformers backend instead. Measured: one INFO line, `Resolved
+- **A skipped plugin does not raise — it gives you a different model.** If this package
+  failed to import, vLLM logs an 18-line `logger.exception` traceback and carries on (its
+  loader catches everything — `vllm/plugins/__init__.py:68-72`). Nothing downstream fails:
+  the architecture never registers, and vLLM resolves `GPTNeoXForCausalLM` through its
+  Transformers backend instead. Measured: one INFO line, `Resolved
   architecture: TransformersForCausalLM`, then normal-looking output from a slower
   implementation. The defence is that `__init__.py` imports only stdlib — no vLLM, no
   torch — so an upstream refactor cannot stop it loading.
@@ -161,9 +176,6 @@ the model against the newer one:
 - **The plugin defers to vLLM by default.** While vLLM still ships `GPTNeoXForCausalLM` in
   tree, installing this changes nothing — it logs that it stood down. Set
   `GPTNEOX_PLUGIN_OVERRIDE=1` to take over.
-- **No Linux CPU nightly wheel.** `https://wheels.vllm.ai/nightly/cpu` publishes only a
-  macOS arm64 build, so the nightly CI leg installs the manylinux CUDA wheel with CPU torch
-  and runs import-level tests only. Released versions do have Linux CPU wheels.
 
 ## Troubleshooting
 

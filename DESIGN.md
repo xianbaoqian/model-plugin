@@ -54,9 +54,11 @@ them one at a time, and a `VERIFIED_BUILDS` table. Three things killed it:
    swapped the CPU wheel for the CUDA one and nothing could generate, the probe reported
    `API surface: all 21 symbols present`. It verified that names resolve — never the thing
    at risk.
-3. **`VERIFIED_BUILDS` could not grow.** Its own rule — record only after a green `pytest`
-   — cannot be satisfied by the nightly leg, which installs a CUDA wheel on a CPU runner
-   and therefore cannot generate. A rule that cannot be met is not a rule.
+3. **`VERIFIED_BUILDS` could not grow.** Its own rule — record only after a green
+   `pytest` — had no automated path to satisfy it, so the table sat at one row while the
+   thing it claimed to track moved every fortnight. A ledger nobody can append to is
+   decoration. (CI now runs the full suite against nightly, so the *information* it wanted
+   exists — as a CI log, which is where a record of "what was green when" belongs.)
 
 What survives is one string, `TESTED_VLLM`, used solely to make the import error in
 `model.py` actionable. The detector is not a probe; it is **CI running the real tests
@@ -76,9 +78,10 @@ that will actually build the model. `test_register_does_not_import_the_model` as
 
 `__init__.py` also imports only stdlib, and that is load-bearing for a second reason:
 `load_plugins_by_group` wraps the entry-point import in a bare `except Exception` and only
-logs, so a module that fails to import is skipped **silently** — after which vLLM resolves
-the architecture through its Transformers backend and serves a different, slower model with
-no error at all.
+logs, so a module that fails to import is skipped **without raising** — an
+18-line traceback goes to the log and startup continues, after which vLLM resolves the
+architecture through its Transformers backend and serves a different, slower model. Nothing
+downstream fails, which is what makes it dangerous.
 
 ## Why the plugin stands down by default
 
@@ -99,7 +102,7 @@ what upstream removal leaves behind.
 rewrites, and diffs. Keeping the copy provably unmodified means:
 
 - upgrading to a newer vLLM is a re-extraction, not a merge
-- `test_plugin_output_matches_in_tree_implementation` comparing against the in-tree model
+- `test_plugin_generates_and_matches_the_in_tree_model` comparing against the in-tree model
   is a real check, not a tautology
 - nobody can quietly "fix" the model here and diverge from upstream without CI noticing
 
@@ -116,17 +119,22 @@ different story — a patch series against a pinned upstream, most likely.
   Depending on a specific unsubmitted build is only expressible out of band, via
   `https://wheels.vllm.ai/<sha>` — so "which nightly did this work on" can only ever be a
   note in `TESTED_VLLM` and a CI log, never something pip enforces.
-- **Nothing here catches a signature change that still imports.** `get_rope` losing a
-  keyword argument imports fine and fails at runtime. Only the `weights` tests catch that,
-  which is why the pinned CI job runs them and the nightly job cannot.
+- **A signature change that still imports is only caught by generation.** `get_rope`
+  losing a keyword argument imports fine and fails at runtime. Both CI legs now run the
+  `weights` tests — `https://wheels.vllm.ai/nightly/cpu` publishes manylinux wheels, so the
+  nightly leg gets a real CPU build — which is the difference between a drift detector that
+  sees import breakage and one that sees behaviour changes too.
 - **No test harness to borrow.** vLLM's wheel ships no `tests/`, no `vllm.testing`, and
   no `pytest11` plugin, so every plugin repo writes its own. The tests here are
   deliberately small enough to copy wholesale into the next model's repo.
 - **This model is the easy case.** GPT-NeoX is a plain decoder-only model that imports no
-  sibling model file. 36% of vLLM's model files import another model's code, and those
-  cannot be extracted independently at all.
+  sibling model file. **53%** of vLLM's registry-listed model modules import another
+  model's code (measured at v0.26.0 by AST over 211 files), and those cannot be
+  extracted independently at all.
 - **This plugin uses one of the six plugin hooks.** It registers a model and stops there.
   A plugin can also ship its own attention backend, KV-cache spec, kernels, quantization
-  method, tool-call parser, chat template, logits processor and HTTP routes — see
-  `../PLUGIN-API.md` for the verified map. Nothing here is doing that because GPT-NeoX
+  method, tool-call parser, chat template, logits processor and HTTP routes — the six entry-point groups are
+  `vllm.general_plugins`, `vllm.platform_plugins`, `vllm.io_processor_plugins`,
+  `vllm.stat_logger_plugins`, `vllm.endpoint_plugins` (`vllm/plugins/__init__.py:18-30`)
+  and `vllm.logits_processors` (`vllm/v1/sample/logits_processor/__init__.py:48`). Nothing here is doing that because GPT-NeoX
   needs none of it; do not read this repo's narrowness as the ceiling.

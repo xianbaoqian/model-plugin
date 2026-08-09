@@ -5,8 +5,8 @@
 The whole extraction is two mechanical edits — rewrite the package-relative imports
 to absolute, stamp a provenance banner — which is the point: if extracting a model
 were hard, per-model plugin repos would not be a serious proposal. It is not hard.
-Keeping the copy *honest* over time is the hard part, which is what `--check` and the
-`VERIFIED_BUILDS` table in `_compat.py` are for.
+Keeping the copy *honest* over time is the hard part, which is what `--check` is for:
+it re-fetches upstream, replays the rewrites, and diffs.
 
     # first extraction, or re-extract against a newer vLLM
     python tools/extract_from_vllm.py --vllm-ref v0.26.0
@@ -14,8 +14,6 @@ Keeping the copy *honest* over time is the hard part, which is what `--check` an
     # CI: is our copy still upstream's file plus exactly the known edits?
     python tools/extract_from_vllm.py --vllm-ref v0.26.0 --check
 
-    # what to paste into REQUIRED_VLLM_API after a re-extraction
-    python tools/extract_from_vllm.py --vllm-ref v0.26.0 --print-api
 
 Sources, in order of preference:
   --vllm-repo PATH   a local vLLM clone; uses `git show REF:PATH` (offline, exact)
@@ -48,7 +46,9 @@ MODELS_PKG = "vllm.model_executor.models"
 BANNER_START = "PROVENANCE — do not edit this banner by hand"
 
 
-def fetch_upstream(ref: str, upstream_path: str, vllm_repo: Path | None) -> tuple[str, str]:
+def fetch_upstream(
+    ref: str, upstream_path: str, vllm_repo: Path | None
+) -> tuple[str, str]:
     """Return `(source, resolved_commit)` for `upstream_path` at `ref`."""
     if vllm_repo is not None:
         source = subprocess.run(
@@ -116,31 +116,18 @@ def stamp_provenance(source: str, ref: str, commit: str, upstream_path: str) -> 
     if doc is None:
         raise SystemExit("extract: upstream file has no module docstring to stamp")
 
-    first_line = doc.strip().splitlines()[0]
-    new_doc = f'"""{first_line}{banner}"""'
+    # Preserve upstream's docstring in FULL and only append the banner. Keeping just
+    # the first line silently dropped content for any model whose docstring is a
+    # paragraph, and `--check` could not detect the loss because both sides of the
+    # comparison went through the same lossy path.
+    original = doc.rstrip()
+    new_doc = f'"""{original}{banner}"""'
 
     node = tree.body[0]
     lines = source.splitlines(keepends=True)
     start = node.lineno - 1
     end = node.end_lineno  # type: ignore[union-attr]
     return "".join(lines[:start]) + new_doc + "\n" + "".join(lines[end:])
-
-
-def derive_api_surface(source: str) -> list[tuple[str, str]]:
-    """The `(module, symbol)` pairs the extracted file imports from vLLM."""
-    tree = ast.parse(source)
-    found: set[tuple[str, str]] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.level or not node.module or not node.module.startswith("vllm"):
-                continue
-            for alias in node.names:
-                found.add((node.module, alias.name))
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("vllm"):
-                    found.add((alias.name, ""))
-    return sorted(found)
 
 
 def strip_banner(source: str) -> str:
@@ -154,7 +141,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--vllm-ref", required=True, help="vLLM tag, branch or SHA")
     parser.add_argument(
-        "--vllm-repo", type=Path, default=None, help="local vLLM clone (offline, exact SHA)"
+        "--vllm-repo",
+        type=Path,
+        default=None,
+        help="local vLLM clone (offline, exact SHA)",
     )
     parser.add_argument("--upstream-path", default=DEFAULT_UPSTREAM_PATH)
     parser.add_argument("--out", type=Path, default=DEFAULT_LOCAL_PATH)
@@ -163,23 +153,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="do not write; exit 1 if the local file differs from a fresh extraction",
     )
-    parser.add_argument(
-        "--print-api",
-        action="store_true",
-        help="print the REQUIRED_VLLM_API tuple for _compat.py and exit",
-    )
     args = parser.parse_args(argv)
 
     upstream, commit = fetch_upstream(args.vllm_ref, args.upstream_path, args.vllm_repo)
     rewritten, notes = rewrite_relative_imports(upstream)
     extracted = stamp_provenance(rewritten, args.vllm_ref, commit, args.upstream_path)
-
-    if args.print_api:
-        print("REQUIRED_VLLM_API: tuple[tuple[str, str], ...] = (")
-        for module, symbol in derive_api_surface(extracted):
-            print(f'    ("{module}", "{symbol}"),')
-        print(")")
-        return 0
 
     if args.check:
         if not args.out.exists():
@@ -211,8 +189,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {args.out} from {args.upstream_path} @ {args.vllm_ref} ({commit})")
     for note in notes:
         print(f"  rewrote: {note}")
-    print("\nnow refresh REQUIRED_VLLM_API in _compat.py if the imports moved:")
-    print(f"  python {Path(__file__).name} --vllm-ref {args.vllm_ref} --print-api")
     return 0
 
 

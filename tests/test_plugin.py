@@ -116,10 +116,10 @@ def test_register_does_not_import_the_model():
 
 
 def test_package_imports_without_vllm_or_torch():
-    """If this package failed to import, vLLM would log it, skip the plugin, and then serve
-    the model through its Transformers backend with no error at all (measured:
-    `Resolved architecture: TransformersForCausalLM`). Importing only stdlib is what makes
-    that outcome unreachable."""
+    """If this package failed to import, vLLM would log a traceback, skip the plugin, and
+    then serve the model through its Transformers backend while nothing downstream failed
+    (measured: `Resolved architecture: TransformersForCausalLM`). Importing only stdlib is
+    what makes that outcome unreachable."""
     out = run(
         """
         import sys
@@ -155,8 +155,8 @@ def test_no_vllm_prefixed_env_vars():
         for m in quoted.finditer(line)
         if m.group(1) not in vllm_envs.environment_variables
     ]
-    assert not offenders, "VLLM_-prefixed env vars vLLM does not define:\n  " + "\n  ".join(
-        offenders
+    assert not offenders, (
+        "VLLM_-prefixed env vars vLLM does not define:\n  " + "\n  ".join(offenders)
     )
 
 
@@ -194,11 +194,21 @@ def test_override_env_hands_the_arch_to_the_plugin():
 @pytest.mark.parametrize(
     "value,expected",
     [
-        ("1", True), ("true", True), ("TRUE", True), ("yes", True), ("on", True),
-        ("", False), ("0", False), ("false", False),
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("yes", True),
+        ("on", True),
+        ("", False),
+        ("0", False),
+        ("false", False),
         # The ones the obvious `not in ("", "0", "false")` got wrong: all of these used
         # to mean *override*, silently handing the arch to the plugin.
-        ("False", False), ("FALSE", False), ("no", False), ("off", False), (" ", False),
+        ("False", False),
+        ("FALSE", False),
+        ("no", False),
+        ("off", False),
+        (" ", False),
     ],
 )
 def test_override_env_is_an_allowlist_not_a_denylist(monkeypatch, value, expected):
@@ -260,6 +270,16 @@ def test_upstream_drift_produces_an_actionable_error():
 # It actually runs
 # --------------------------------------------------------------------------------
 
+GEN_IDS = """
+import json
+from vllm import LLM, SamplingParams
+llm = LLM(model="EleutherAI/pythia-70m", max_model_len=256, enforce_eager=True,
+          dtype="float32", {extra})
+o = llm.generate(["The capital of France is"],
+                 SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0]
+print("@@" + json.dumps({{"token_ids": list(o.token_ids), "text": o.text}}))
+"""
+
 GEN = """
 import json
 from vllm import LLM, SamplingParams
@@ -304,8 +324,64 @@ def test_works_from_source_without_being_installed():
     """The pre-wheel path. Entry points live in `.dist-info`, so a plain checkout registers
     nothing; `model_class_overrides` is vLLM's escape hatch and it re-applies inside every
     worker. Guards against the plugin growing a dependency on being installed."""
+    # `VLLM_PLUGINS=""` is an empty allowlist, so no plugin loads and the entry point
+    # cannot be what registers the arch. Asserting that precondition is the point: an
+    # earlier version of this test silently proved nothing because the plugin was still
+    # installed and doing the work. (The same shape as a stale *.egg-info making the
+    # "pure source" check pass — verify the precondition, never assume it.)
+    out = run(
+        f"""
+        from importlib.metadata import entry_points
+        from vllm import ModelRegistry
+        from vllm.plugins import load_general_plugins
+        load_general_plugins()
+        assert "{ARCH}" not in ModelRegistry.models or \\
+            ModelRegistry.models["{ARCH}"].module_name.startswith("vllm."), \\
+            "plugin registered despite VLLM_PLUGINS='' — precondition broken"
+        print("PRECONDITION_OK")
+        """,
+        env={"VLLM_PLUGINS": ""},
+    )
+    assert "PRECONDITION_OK" in out, out
+
     text = _generate(
         extra=f'model_class_overrides={{"{ARCH}": "{MODEL_MODULE}:GPTNeoXForCausalLM"}}',
-        env={"VLLM_PLUGINS": ""},  # prove it is the override doing the work, not the plugin
+        env={"VLLM_PLUGINS": ""},
     )
     assert text.strip(), "empty completion via model_class_overrides"
+
+
+@pytest.mark.weights
+def test_output_matches_the_recorded_golden():
+    """The oracle that outlives the reference.
+
+    `test_plugin_generates_and_matches_the_in_tree_model` is the better check, but its
+    oracle is vLLM's own copy of the model — which disappears on the day vLLM drops the
+    architecture, i.e. exactly when this plugin starts mattering. So the reference output
+    was recorded from the in-tree model *while it still existed*
+    (`tests/golden/*.json`) and is compared against from then on.
+
+    A mismatch is not automatically a bug. It means one of: upstream changed the
+    numerics, the extraction changed the model, or you are on a different backend from
+    the one the golden was recorded on (CPU wheel, float32, greedy). Find out which
+    before regenerating — regenerating is how a real regression gets laundered into a
+    new baseline.
+    """
+    golden_path = Path(__file__).parent / "golden" / "pythia-70m-greedy-fp32.json"
+    golden = json.loads(golden_path.read_text())
+
+    out = run(
+        GEN_IDS.format(extra=""),
+        env={"VLLM_CPU_KVCACHE_SPACE": "2", plugin.OVERRIDE_ENV: "1"},
+        timeout=1800,
+    )
+    marker = [ln for ln in out.splitlines() if ln.startswith("@@")]
+    assert marker, out[-3000:]
+    got = json.loads(marker[-1][2:])
+
+    assert got["token_ids"] == golden["token_ids"], (
+        "plugin output differs from the recorded golden.\n"
+        f"  golden : {golden['token_ids']}\n  got    : {got['token_ids']}\n"
+        f"  golden text: {golden['text']!r}\n  got text   : {got['text']!r}\n"
+        f"  recorded on: {golden['_recorded']}"
+    )

@@ -18,8 +18,14 @@ an install — it writes `.dist-info`, which is what makes the entry point visib
 plain checkout, skip packaging (see README §"Running it before there is a wheel"):
 
 ```bash
-PYTHONPATH=src python -m pytest -q -m "not weights"
+PYTHONPATH=src python -m pytest -q -m "not weights" -k "not entry_point"
 ```
+
+`-k "not entry_point"` is not a workaround, it is the point: two tests assert on installed
+distribution metadata, and with nothing installed they *must* fail. Run the full fast suite
+without them and you get a green result that proves the plugin works from source; run it
+with them and the failures are telling you the truth about entry points (README §"Running
+it before there is a wheel").
 
 A stale `src/*.egg-info` from a previous editable install *also* makes the entry point
 resolve from source, so delete it before testing the no-install path or you will fool
@@ -32,8 +38,8 @@ yourself, as I did.
 ## Test
 
 ```bash
-pytest -q -m "not weights"   # ~60 s, no downloads — what nightly CI runs
-pytest -q                    # adds real generation on EleutherAI/pythia-70m
+pytest -q -m "not weights"   # ~1-2 min, no downloads
+pytest -q                    # adds real generation — what both CI legs now run
 ```
 
 Each test corresponds to a failure that was actually observed, not a hypothetical; if you
@@ -87,15 +93,18 @@ Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` and `PINNED_VLL
   every unknown one; there is a test.
 - **Nothing new gets imported from vLLM without a reason.** Every symbol added is another
   thing that can move underneath us.
-- **`__init__.py` imports only stdlib.** If it ever raises, vLLM skips the plugin silently
-  and serves the model through its Transformers backend instead — no error, wrong model.
+- **`__init__.py` imports only stdlib.** If it ever raises, vLLM logs a traceback,
+  carries on without the plugin, and serves the model through its Transformers backend
+  instead. Nothing fails — you just get the wrong model.
 
 ## Using this repo as a template for another model
 
 The machinery is model-agnostic; four things are model-specific.
 
-1. Pick a model whose file imports no sibling model file — 64% of vLLM's flat-tier model
-   files qualify, and `from .llama import ...` means it does not. For a model under
+1. Pick a model whose file imports no sibling model file. Measured at v0.26.0 by AST over
+   the 211 registry-listed modules under `vllm/model_executor/models/`: **47% import no
+   other registry-listed model**, 53% do. `from .llama import ...` means yours does not
+   qualify. For a model under
    `vllm/models/<name>/` the whole directory lifts out, but you must give it **its own
    torch operator namespace** via `direct_register_custom_op(target_lib=…)`, or
    `torch.library` will raise on the duplicate `vllm::` op.
@@ -115,9 +124,9 @@ before reintroducing it.
 The probe was a reimplementation of the `import` statement, kept in sync with the real
 imports by a test — and it reported "all 21 symbols present" during a run where the wrong
 wheel was installed and nothing could generate. It verified that names resolve, which was
-never the thing at risk. `VERIFIED_BUILDS` was structurally stuck at one row, because the
-rule that governed it ("record only after a green pytest") cannot be met by the nightly leg,
-which cannot generate. And most bugs that apparatus caught were bugs *in* that apparatus.
+never the thing at risk. `VERIFIED_BUILDS` was structurally stuck at one row, because
+nothing automated could satisfy the rule that governed it ("record only after a green
+pytest"). And most bugs that apparatus caught were bugs *in* that apparatus.
 
 What replaced all of it: the pip pin (which is the version lock), one `TESTED_VLLM` string
 used to make the import error actionable, and tests that run the model.
