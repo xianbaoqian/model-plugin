@@ -4,7 +4,7 @@ Users want [README.md](README.md). This is for whoever maintains this repo, or c
 a template for another model.
 
 Vendoring a model out of vLLM is `curl` plus two `sed` rewrites. **Everything that is
-actually hard lives in the 154 lines that connect it to vLLM**, and almost none of it is
+actually hard lives in the 80 lines that connect it to vLLM**, and almost none of it is
 guessable — every rule below exists because the obvious version of it failed, measurably,
 while building this.
 
@@ -15,12 +15,11 @@ while building this.
 | 1 | Entry point group is **`vllm.general_plugins`** | `vllm.plugins` matches nothing; the plugin looks installed and does nothing |
 | 2 | `register()` runs in **every process** and must be re-entrant | works in the front end, model missing in the workers |
 | 3 | Hand the registry a **`"module:class"` string**, never a class | imports torch before a fork → `Cannot re-initialize CUDA in forked subprocess` |
-| 4 | Register the **package**, not the submodule | vLLM's model-info cache keys on one static file and serves a stale entry after re-vendoring |
+| 4 | Target the **model module itself**, not a re-exporting shim | the model-info cache keys on a file that never changes, and serves a stale entry after re-vendoring |
 | 5 | `__init__.py` imports **stdlib only** | the import error is logged and swallowed; vLLM silently serves the Transformers backend |
 | 6 | **Stand down** while the arch is in tree; parse the override with an **allowlist** | installing the plugin changes which code serves the model — and `=False` means *on* |
-| 7 | **Guard** the model import | upstream drift surfaces as a bare `ImportError` five frames into engine startup |
-| 8 | No **`VLLM_`-prefixed** env vars | `validate_environ` warns every startup, hard-fails under `--fail-on-environ-validation` |
-| 9 | Shipping kernels? Own your **torch namespace** | re-registering a `vllm::` op raises; the plugin cannot coexist with the in-tree copy |
+| 7 | No **`VLLM_`-prefixed** env vars | `validate_environ` warns every startup, hard-fails under `--fail-on-environ-validation` |
+| 8 | Shipping kernels? Own your **torch namespace** | re-registering a `vllm::` op raises; the plugin cannot coexist with the in-tree copy |
 
 The rest of this section is why.
 
@@ -36,19 +35,30 @@ which matches nothing), and a plain source checkout registers **nothing**, becau
 Because `register()` runs once per process it must be re-entrant and cheap. Ours makes one
 registry call.
 
-### 3–4. What you register matters twice
+### 3–4. What you register, and where it points
 
 Pass a **string**, so vLLM stores a `_LazyRegisteredModel` and imports it in the process
 that will actually build the model. Passing the class imports torch in the parent and breaks
 forked workers.
 
-Pass the **package** (`pkg:Class`), not the submodule (`pkg.model:Class`).
-`_LazyRegisteredModel._get_modelinfo_module_hash` (vLLM `registry.py:912`) hashes the whole
-package only when the target is an `__init__.py`; otherwise just that file. Pointing at a
-static shim keys vLLM's on-disk model-info cache to something that never changes when you
-re-vendor, so a fresh model is served from a stale entry. Rules 3 and 4 pull against each
-other — the package must be importable without torch — and PEP 562 `__getattr__` satisfies
-both.
+Point at **`pkg.gpt_neox:Class`** — the model file itself. vLLM caches the model's
+`_ModelInfo` to disk keyed on a hash of the target module
+(`_LazyRegisteredModel._get_modelinfo_module_hash`, vLLM `registry.py:912`), so the target
+must be a file that changes when you re-vendor. Measured, by appending a byte to
+`gpt_neox.py` and recomputing:
+
+| target | hashes | on re-vendor |
+|---|---|---|
+| `pkg.model:Class` (a shim) | `model.py` | **stale** — shim never changes |
+| `pkg:Class` (the package) | `__init__.py`, rglobbed | invalidates |
+| `pkg.gpt_neox:Class` | `gpt_neox.py` | invalidates |
+
+An earlier version routed through a static `model.py` shim to attach a nicer error message,
+which forced the *package* target (whose hash covers every file) plus a PEP 562
+`__getattr__` to keep the package importable without torch. Naming the model module gets
+the same cache behaviour for free, and the shim — whose message vLLM logs and swallows
+anyway — is gone. The string is built from `__name__`, and a test imports it and asserts it
+lands on the real class in `gpt_neox.py`.
 
 ### 5. The failure mode that produces no error at all
 
@@ -74,18 +84,6 @@ Parse that flag with an allowlist. The natural `value not in ("", "0", "false")`
 the most common spellings. When the default is the safe state, unknown input must fall to
 safe.
 
-### 7. Make drift legible
-
-Python already names the moved symbol. What it cannot say is *"this is an upstream refactor,
-here is the last version that worked, re-vendor."* `model.py` catches the import —
-`Exception`, not just `ImportError`, because the model runs upstream machinery at import
-time (`@support_torch_compile`, vLLM base classes) so drift can surface as `TypeError` at
-class-creation — and re-raises with that sentence, keeping the original as `__cause__`.
-
-An earlier version instead kept a table of the 21 symbols the model imports and probed them
-one by one. That was a reimplementation of `import`, and it reported "all 21 symbols
-present" during a run where the wrong wheel was installed and nothing could generate. The
-exception object is a better oracle than a list restating it.
 
 ## The version lock is the pip pin, and nothing else
 

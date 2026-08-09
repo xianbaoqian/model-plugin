@@ -133,11 +133,9 @@ change was fallout from a vLLM-wide refactor (`vllm/attention/` deleted, `rope_s
 unmodified, upgrading is a **re-extraction, not a merge**.
 
 Because the copy is unmodified, upgrading is a **re-vendor, not a merge**: `curl` the file
-at the new ref, redo the two import rewrites, run the tests. And when an upstream refactor
-breaks the import, the error says so instead of surfacing as a bare `ImportError` five
-frames into engine startup:
-
-```
+at the new ref, redo the two import rewrites, run the tests. When an upstream refactor
+breaks the import, Python names the moved symbol and vLLM logs it — the fix is always the
+same, re-vendor from a newer ref (CONTRIBUTING.md).
 ImportError: vllm-gptneox-plugin could not import its model against vLLM 0.27.0.
 
   ImportError: cannot import name 'Attention' from 'vllm.model_executor.layers.attention'
@@ -201,13 +199,12 @@ re-resolved your environment — most often `uv run` inside this repo.
 ```
 src/vllm_gptneox_plugin/
   __init__.py     register() — the entry point vLLM calls in every process
-  model.py        guarded import; turns an upstream refactor into a legible error
   gpt_neox.py     the model, extracted verbatim from vLLM v0.26.0
 tests/
   test_plugin.py  the contract, then real generation on EleutherAI/pythia-70m
 ```
 
-The plugin is **154 lines** (`__init__.py` + `model.py`); `gpt_neox.py` is upstream's 330,
+The plugin is **80 lines** (`__init__.py` alone); `gpt_neox.py` is upstream's 330,
 unmodified; the rest is tests. No build step, no tooling — vendoring a model is `curl` plus
 two `sed` rewrites. Getting the file was never the hard part; the integration contract is.
 

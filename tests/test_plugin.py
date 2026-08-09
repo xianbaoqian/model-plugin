@@ -13,6 +13,7 @@ exercises discovery from a cold interpreter.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -27,9 +28,7 @@ import pytest
 import vllm_gptneox_plugin as plugin
 
 ARCH = plugin.ARCHITECTURE
-# The registered target is the package, not model.py — see __init__.py note (3) on
-# vLLM's model-info cache hashing the whole package only for an __init__.py target.
-MODEL_MODULE = "vllm_gptneox_plugin"
+MODEL_MODULE = "vllm_gptneox_plugin.gpt_neox"
 SRC_ROOT = Path(plugin.__file__).parent
 
 
@@ -236,34 +235,26 @@ def test_fully_replaces_in_tree_support_once_vllm_drops_it():
     assert f"CLASS vllm_gptneox_plugin.gpt_neox {ARCH}" in out, out
 
 
-def test_upstream_drift_produces_an_actionable_error():
-    """Simulate the refactor that actually happened — `vllm/attention/` deleted, the model's
-    `Attention` import unresolvable — and check the message says what to do rather than
-    leaving a bare ImportError five frames into engine startup."""
-    out = run(
-        """
-        import sys
+def test_model_target_resolves_to_the_real_class():
+    """`MODEL_TARGET` is a string, so nothing but a test can prove it is not a typo.
 
-        class Blocker:
-            def find_spec(self, name, path=None, target=None):
-                if name == "vllm.model_executor.layers.attention":
-                    raise ImportError("cannot import name 'Attention'")
-                return None
+    It is built from `__name__` rather than hardcoded, so renaming the package cannot
+    leave it dangling — but the module and class halves are still text. Import them the
+    same way vLLM's `_LazyRegisteredModel` does, and check the result is the class we
+    think it is.
+    """
+    module_name, _, class_name = plugin.MODEL_TARGET.partition(":")
+    assert module_name and class_name, plugin.MODEL_TARGET
 
-        sys.meta_path.insert(0, Blocker())
-        sys.modules.pop("vllm.model_executor.layers.attention", None)
-        try:
-            import vllm_gptneox_plugin.model  # noqa: F401
-            print("NO_ERROR")
-        except ImportError as exc:
-            print("MESSAGE_START")
-            print(exc)
-        """
-    )
-    assert "NO_ERROR" not in out, out
-    assert "upstream refactor" in out, out
-    assert "re-vendor" in out.lower(), out
-    assert plugin.TESTED_VLLM in out, out
+    module = importlib.import_module(module_name)
+    cls = getattr(module, class_name, None)
+    assert cls is not None, f"{plugin.MODEL_TARGET} does not resolve"
+    assert cls.__name__ == plugin.ARCHITECTURE
+
+    # And the target must name the model file itself, not a re-exporting shim: vLLM keys
+    # its on-disk _ModelInfo cache on a hash of this module, so pointing at a file that
+    # does not change when the model is re-vendored serves a stale entry.
+    assert Path(module.__file__).name == "gpt_neox.py", module.__file__
 
 
 # --------------------------------------------------------------------------------
