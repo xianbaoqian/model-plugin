@@ -110,16 +110,71 @@ vLLM build with:
 uv pip install -e . --no-deps
 ```
 
-## What is and is not proven
+## Real generation, and parity with in-tree
 
-**Proven on hardware:** plugin discovery, registration of all three architectures,
-resolution to the plugin's class rather than a Transformers fallback, vLLM's own
-`_ModelInfo` inspection, `tokenizer_mode` auto-selection, and the `deepseek_v4_fp8`
-quantization method — with vLLM shipping none of the model.
+Full run with the **actual 149 GB checkpoint**, TP4 on 4× GB300, `kv_cache_dtype=fp8_ds_mla`,
+greedy, `max_model_len=4096`. Each leg is the same script; only the vLLM and `VLLM_PLUGINS`
+differ.
 
-**Not proven:** weight loading and generation. That needs the real DeepSeek-V4 checkpoint,
-which vLLM's own registry marks `is_available_online=False`. The nearest reachable step is
-constructing the model with `load_format="dummy"` on a shrunk config.
+| leg | served_by | KV blocks | tok/s |
+|---|---|---|---|
+| A-intree *(cold JIT)* | `vllm.models.deepseek_v4` | 218806 | 18.7 |
+| A2 | `vllm.models.deepseek_v4` | 218806 | 19.8 |
+| A3 | `vllm.models.deepseek_v4` | 218806 | 19.8 |
+| **B (plugin)** | **`vllm_deepseek_v4_plugin`** | **218806** | **19.5** |
+
+Token-id comparison across all four legs:
+
+```
+A2 vs A3 : identical 3/3 prompts        A-intree vs A2 : differs p1@tok46
+A2 vs B  : identical 3/3 prompts        A-intree vs A3 : differs p1@tok46
+A3 vs B  : identical 3/3 prompts        A-intree vs B  : differs p1@tok46
+```
+
+**The plugin is token-identical to in-tree.** The outlier is the *first* run, which
+disagrees with every later run including other in-tree runs — vLLM's own cold-JIT
+nondeterminism, not a plugin effect. Running the control twice is what makes that
+attributable; with a single control leg the diff would have been unexplained.
+
+KV block count is identical across all four, which matters because that is the axis a
+plugin-owned KV-cache spec silently corrupts. Throughput is within 1.5%.
+
+Sample output (identical in both legs):
+
+```
+"The capital of France is Paris."
+"def fibonacci(n): if n <= 0: return 0 / elif n == 1: return 1 / else: fibonacci(n-1) + fibonacci(n-2)"
+"The sky is blue because of Rayleigh scattering, where shorter blue wavelengths ..."
+```
+
+### What it took: five incompletenesses in the eviction, none in the plugin
+
+Every red run was vLLM-side or harness-side:
+
+1. registry entries (by design)
+2. `quantization/__init__.py` imported the deleted module **unconditionally**, breaking
+   *every* quantization method — fixed in `e7e19aa359`
+3. missing `kv_cache_dtype="fp8_ds_mla"` — harness error
+4. `AttentionBackendEnum` members whose values point into the evicted directory — turned
+   out **not** to matter here, because DSv4 selects its backend model-driven via
+   `Attention(attn_backend=...)`, so the enum is never consulted. A `register_backend`
+   rebind was written, measured to be inert, and deleted rather than shipped.
+5. `kimi_k3_triton_warmup` imported Kimi-K3 — which hard-imports DeepSeek-V4 — for
+   **every** model, so the warmup killed workers serving something else entirely. Fixed in
+   `946ef37680`. This was the actual blocker.
+
+Three of those share one root cause worth naming: **an unconditional import inside a
+function that is otherwise lazily gated** (`quantization/__init__.py`,
+`kimi_k3_triton_warmup.py`, `sparse_mla_triton_warmup.py`). That is what makes a model
+directory look evictable when it is not, and all three surface **in the workers**, after the
+front end has reported healthy architecture and quantization resolution. A front-end-only
+test passes every time.
+
+### Still not proven
+
+Long context (tested at 4096, model supports 1M), concurrency and TTFT/TPOT under load,
+gsm8k or any task eval, TP≠4, and the MTP/DSpark draft paths. See
+[PLUGIN-WORKFLOW.md](../../blob/master/PLUGIN-WORKFLOW.md) §5 for the matrix these belong in.
 
 ## Provenance and licence
 
