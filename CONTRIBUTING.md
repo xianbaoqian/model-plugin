@@ -81,10 +81,11 @@ curl -sL "https://raw.githubusercontent.com/vllm-project/vllm/$REF/vllm/model_ex
 pytest
 ```
 
-Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` and `PINNED_VLLM` in
-`.github/workflows/ci.yml` to the version you just went green on.
+Then bump `TESTED_VLLM` in `src/vllm_gptneox_plugin/__init__.py` to the version you just
+went green on. That is the only place it lives: the pinned CI job reads it out of the
+source, and `register()` logs it next to the vLLM actually running.
 
-**When a new vLLM release lands**, same thing with `--vllm-ref vX.Y.Z`.
+**When a new vLLM release lands**, same thing with `REF=vX.Y.Z` instead of `REF=main`.
 
 ## Rules for this repo
 

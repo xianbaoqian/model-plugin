@@ -18,9 +18,11 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch:
 
-env:
-  # Keep in lockstep with TESTED_VLLM in src/vllm_gptneox_plugin/__init__.py.
-  PINNED_VLLM: "0.26.0"
+# No PINNED_VLLM here on purpose. It used to be duplicated in this file and kept "in
+# lockstep" with the source by hand, which is a promise a comment cannot keep: the
+# constant it named did not exist for several commits, while this file and CONTRIBUTING.md
+# both told maintainers to bump it. The version now has exactly one home,
+# `TESTED_VLLM` in src/vllm_gptneox_plugin/__init__.py, and the job below reads it.
 
 jobs:
   pinned:
@@ -44,6 +46,18 @@ jobs:
       # vllm==X.Y.Z+cpu wheel with PyPI's CUDA build, after which nothing generates.
       - name: system deps
         run: sudo apt-get update -qq && sudo apt-get install -y libnuma1 g++ python3-dev
+
+      # Read the pinned version out of the source rather than restating it here. This is
+      # only possible because the package imports on the stdlib alone — the property
+      # `test_package_imports_without_vllm_or_torch` exists to guarantee — so no venv, no
+      # vLLM and no install are needed yet. If that invariant ever breaks, this step fails
+      # loudly here rather than the two copies drifting apart in silence.
+      - name: read TESTED_VLLM from the source
+        run: |
+          V=$(python -c "import sys; sys.path.insert(0, 'src'); \
+                         import vllm_gptneox_plugin as p; print(p.TESTED_VLLM)")
+          echo "Pinned vLLM (from src/vllm_gptneox_plugin/__init__.py): $V"
+          echo "PINNED_VLLM=$V" >> "$GITHUB_ENV"
 
       - name: install vLLM (pinned CPU wheel)
         run: |
@@ -125,7 +139,9 @@ jobs:
               `/actions/runs/${context.runId}\n\n` +
               `Likely an upstream refactor moved a symbol the model imports. ` +
               `Re-vendor gpt_neox.py from vLLM main (CONTRIBUTING.md), then bump ` +
-              `TESTED_VLLM and PINNED_VLLM to the version you went green on.`;
+              `\`TESTED_VLLM\` in \`src/vllm_gptneox_plugin/__init__.py\` to the ` +
+              `version you went green on. That is the only place it lives — the ` +
+              `pinned job reads it from there.`;
             if (open.length) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo,

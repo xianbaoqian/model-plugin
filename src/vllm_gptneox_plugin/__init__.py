@@ -39,12 +39,25 @@ from __future__ import annotations
 import logging
 import os
 
-__all__ = ["ARCHITECTURE", "MODEL_TARGET", "register"]
+__all__ = ["ARCHITECTURE", "MODEL_TARGET", "TESTED_VLLM", "register"]
 
 logger = logging.getLogger(__name__)
 
 ARCHITECTURE = "GPTNeoXForCausalLM"
 MODEL_TARGET = f"{__name__}.gpt_neox:{ARCHITECTURE}"
+
+# The vLLM build this suite last went green against, real generation included.
+#
+# Not a constraint — `pyproject.toml` declares a floor (`vllm>=`) on purpose, because an
+# `==` pin steals the version choice from the operator and is stale within a fortnight.
+# This is the other half of that trade: the operator picks the version, and this records
+# what was actually verified, so a bug report carries both numbers instead of one.
+#
+# Packaging metadata cannot hold it — PyPI has 93 `vllm` releases and 0 with `rc`, `dev`,
+# or a local segment, so a plugin literally cannot say "I work with main" in a pin. A
+# string in code can. `register()` logs it beside the running version, and `ci.yml` reads
+# it, so this is the one place to bump when you re-vendor.
+TESTED_VLLM = "0.26.0"
 
 # Take over an architecture vLLM still ships in tree. Default is to stand down, so
 # installing this can never silently change which code serves your model.
@@ -65,6 +78,7 @@ def _override_requested() -> bool:
 
 def register() -> None:
     """Entry point for `vllm.plugins.load_general_plugins()`. Must be re-entrant."""
+    import vllm
     from vllm import ModelRegistry
 
     if (
@@ -80,4 +94,15 @@ def register() -> None:
         return
 
     ModelRegistry.register_model(ARCHITECTURE, MODEL_TARGET)
-    logger.info("vllm-gptneox-plugin: registered %s -> %s", ARCHITECTURE, MODEL_TARGET)
+    # Both versions, always, on the one line an operator greps for. vLLM logs a plugin's
+    # *name* but never its version or what it was built against, so without this a bug
+    # report says "the plugin is broken" and the first round trip is spent asking which
+    # vLLM. Emitting it unconditionally — rather than warning only on mismatch — keeps
+    # this a single path with no threshold to tune and no false alarm to suppress.
+    logger.info(
+        "vllm-gptneox-plugin: registered %s -> %s (tested against vLLM %s, running %s)",
+        ARCHITECTURE,
+        MODEL_TARGET,
+        TESTED_VLLM,
+        vllm.__version__,
+    )

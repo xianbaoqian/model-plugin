@@ -37,11 +37,23 @@ def _isolated_vllm_cache(tmp_path_factory):
     """Give the whole session a private, empty vLLM cache.
 
     vLLM memoises `_ModelInfo` to `$VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json`,
-    keyed on a hash of the target module (registry.py:912). That hash covers this whole
-    package, so a re-extracted `gpt_neox.py` does invalidate it — but only because the
-    registered target is the package. Any future change back to a per-file target, or a
-    cache entry orphaned by renaming the target, would let a test pass against a model it
-    is not actually loading. Cheapest way to never think about it again: start cold.
+    keyed on a hash of the target module (`_get_modelinfo_module_hash`,
+    registry.py:876-892). That function branches: an `__init__.py` target hashes the whole
+    package via `rglob("*.py")`, anything else hashes *only that file*. `MODEL_TARGET`
+    names `gpt_neox.py`, so the key is exactly the vendored file — re-vendor it and the
+    entry invalidates, which is the reason the target names the model file rather than a
+    shim (see the module docstring in `__init__.py`).
+
+    What that key does **not** contain is a vLLM version — not in the directory
+    (`VLLM_CACHE_ROOT/modelinfos`, registry.py:868-869), not in the filename
+    (:871-873), not in the hash. Compare `compilation/decorators.py:259`, which does
+    `sha256_hash.update(vllm.__version__.encode())`. So an unchanged plugin file across a
+    vLLM upgrade reuses cached capability flags — `is_text_generation_model`,
+    `supports_pp`, `attn_type` and the rest — computed against the *previous* vLLM. An
+    in-tree model cannot hit this: its bytes ship with vLLM and change every release. It
+    is a plugin-only staleness vector, and a frozen plugin is the case that triggers it.
+
+    Tests must not depend on any of that, so: start cold.
 
     Subprocesses inherit this through `run()`, which copies `os.environ`.
     """
@@ -138,6 +150,60 @@ def test_package_imports_without_vllm_or_torch():
         """
     )
     assert "IMPORTED_OK" in out, out
+
+
+def test_every_module_in_the_package_imports():
+    """The failure that killed vLLM's own reference model plugin.
+
+    bart-plugin ships two model files with different import hygiene. `bart.py:40-53`
+    wraps the `vllm.attention` -> `vllm.model_executor.layers.attention` move in a
+    try/except; `florence2.py:16` makes the same import unguarded. vLLM deleted that
+    package in a608b4c6c2 (#32064), first released in v0.16.0 — so Florence-2 has raised
+    `ModuleNotFoundError: No module named 'vllm.attention'` ever since, across most of the
+    range bart-plugin itself declares (`vllm>=0.13.0,<=0.24.0`). Reproduced against vLLM
+    0.26.0 on 2026-08-14; vLLM still directs Florence-2 users there from
+    `_OOT_SUPPORTED_MODELS`.
+
+    Nothing caught it because registration is lazy. `register()` hands vLLM a
+    `"module:class"` string and returns success, so the plugin reports both architectures
+    registered and looks healthy right up until somebody asks for that model.
+
+    This package has one model file, and `test_model_target_resolves_to_the_real_class`
+    imports it — but only because it is the *registered* target. That is luck, not
+    coverage. Walk every module, so a second model file cannot rot in silence, and report
+    all failures at once instead of stopping at the first.
+    """
+    modules = sorted(
+        f"{plugin.__name__}.{path.stem}"
+        for path in SRC_ROOT.glob("*.py")
+        if path.name != "__init__.py"
+    )
+    assert modules, f"no importable modules found under {SRC_ROOT}"
+
+    failures = []
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 — report every failure, not the first
+            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+
+    assert not failures, "modules that do not import:\n  " + "\n  ".join(failures)
+
+
+def test_tested_vllm_is_readable_the_way_ci_reads_it():
+    """CI derives the pinned wheel from `TESTED_VLLM` instead of restating it.
+
+    The version used to live in two places kept "in lockstep" by a comment, and for
+    several commits the constant named by that comment did not exist at all — while
+    `ci.yml` and CONTRIBUTING.md both told maintainers to bump it. A promise no code
+    checks is worse than no promise, so this checks it.
+
+    Shape matters as much as presence: the pinned job interpolates the value straight
+    into `vllm==${PINNED_VLLM}+cpu` and a wheels.vllm.ai URL, so anything with
+    whitespace or a stray quote fails later and less clearly.
+    """
+    assert isinstance(plugin.TESTED_VLLM, str)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", plugin.TESTED_VLLM), plugin.TESTED_VLLM
 
 
 def test_no_vllm_prefixed_env_vars():
@@ -261,28 +327,56 @@ def test_model_target_resolves_to_the_real_class():
 # It actually runs
 # --------------------------------------------------------------------------------
 
-GEN_IDS = """
+# Every generation payload carries the module that served it, so a test comparing outputs
+# can prove the two runs really were different implementations. Without it, an override
+# that silently failed to apply makes both legs the *same* in-tree model, the texts match,
+# and the comparison passes having tested nothing — the vacuous-green shape that let
+# bart-plugin report success while half of what it registers could not even import.
+#
+# Read it *after* `LLM(...)`, never at module scope. `load_general_plugins()` runs inside
+# `EngineArgs.__post_init__`, so before the engine is built the registry still holds vLLM's
+# in-tree entry and this reports `vllm.model_executor.models.gpt_neox` no matter what the
+# override says. The first version of this read it too early and the assertion caught it.
+_SERVED_BY = """
+import vllm_gptneox_plugin as _p
+from vllm import ModelRegistry as _R
+_served = _R.models[_p.ARCHITECTURE].module_name
+"""
+
+GEN_IDS = (
+    """
 import json
 from vllm import LLM, SamplingParams
 llm = LLM(model="EleutherAI/pythia-70m", max_model_len=256, enforce_eager=True,
           dtype="float32", {extra})
+"""
+    + _SERVED_BY
+    + """
 o = llm.generate(["The capital of France is"],
                  SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0]
-print("@@" + json.dumps({{"token_ids": list(o.token_ids), "text": o.text}}))
+print("@@" + json.dumps({{"token_ids": list(o.token_ids), "text": o.text,
+                          "served_by": _served}}))
 """
+)
 
-GEN = """
+GEN = (
+    """
 import json
 from vllm import LLM, SamplingParams
 llm = LLM(model="EleutherAI/pythia-70m", max_model_len=256, enforce_eager=True,
           dtype="float32", {extra})
+"""
+    + _SERVED_BY
+    + """
 out = llm.generate(["The capital of France is"],
                    SamplingParams(temperature=0.0, max_tokens=12))
-print("@@" + json.dumps({{"text": out[0].outputs[0].text}}))
+print("@@" + json.dumps({{"text": out[0].outputs[0].text, "served_by": _served}}))
 """
+)
 
 
-def _generate(extra: str = "", env: dict[str, str] | None = None) -> str:
+def _generate(extra: str = "", env: dict[str, str] | None = None) -> dict:
+    """Generate once in a fresh interpreter; return `{"text": …, "served_by": …}`."""
     out = run(
         GEN.format(extra=extra),
         env={"VLLM_CPU_KVCACHE_SPACE": "2", **(env or {})},
@@ -290,7 +384,7 @@ def _generate(extra: str = "", env: dict[str, str] | None = None) -> str:
     )
     marker = [ln for ln in out.splitlines() if ln.startswith("@@")]
     assert marker, out[-3000:]
-    return json.loads(marker[-1][2:])["text"]
+    return json.loads(marker[-1][2:])
 
 
 @pytest.mark.weights
@@ -300,13 +394,20 @@ def test_plugin_generates_and_matches_the_in_tree_model():
     Only possible while vLLM still ships the architecture; once it drops it there is
     nothing to compare against — which is the argument for extracting *before* removal.
     """
-    plugin_text = _generate(env={plugin.OVERRIDE_ENV: "1"})
-    assert plugin_text.strip(), "empty completion"
+    plugin_run = _generate(env={plugin.OVERRIDE_ENV: "1"})
+    assert plugin_run["text"].strip(), "empty completion"
 
-    in_tree_text = _generate(env={"VLLM_PLUGINS": ""})  # empty allowlist => no plugins
-    assert plugin_text == in_tree_text, (
-        f"extracted model diverged from in-tree\n  plugin : {plugin_text!r}\n"
-        f"  in-tree: {in_tree_text!r}"
+    in_tree_run = _generate(env={"VLLM_PLUGINS": ""})  # empty allowlist => no plugins
+
+    # Assert the two legs really are different implementations *before* comparing them.
+    # If the override quietly failed to apply, both would be vLLM's own model, the texts
+    # would match trivially, and this test would be green while proving nothing.
+    assert plugin_run["served_by"] == MODEL_MODULE, plugin_run["served_by"]
+    assert in_tree_run["served_by"].startswith("vllm."), in_tree_run["served_by"]
+
+    assert plugin_run["text"] == in_tree_run["text"], (
+        f"extracted model diverged from in-tree\n  plugin : {plugin_run['text']!r}\n"
+        f"  in-tree: {in_tree_run['text']!r}"
     )
 
 
@@ -335,11 +436,15 @@ def test_works_from_source_without_being_installed():
     )
     assert "PRECONDITION_OK" in out, out
 
-    text = _generate(
+    # No `served_by` assertion here, deliberately: `model_class_overrides` is applied at
+    # resolve time and never writes to `ModelRegistry`, so the registry still names vLLM's
+    # own module even though the plugin's class is what gets loaded. The precondition
+    # above is what makes this leg meaningful.
+    payload = _generate(
         extra=f'model_class_overrides={{"{ARCH}": "{MODEL_MODULE}:GPTNeoXForCausalLM"}}',
         env={"VLLM_PLUGINS": ""},
     )
-    assert text.strip(), "empty completion via model_class_overrides"
+    assert payload["text"].strip(), "empty completion via model_class_overrides"
 
 
 @pytest.mark.weights
@@ -369,6 +474,8 @@ def test_output_matches_the_recorded_golden():
     marker = [ln for ln in out.splitlines() if ln.startswith("@@")]
     assert marker, out[-3000:]
     got = json.loads(marker[-1][2:])
+    # The golden is only evidence about *this* plugin if the plugin served it.
+    assert got["served_by"] == MODEL_MODULE, got["served_by"]
 
     assert got["token_ids"] == golden["token_ids"], (
         "plugin output differs from the recorded golden.\n"

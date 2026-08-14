@@ -24,7 +24,15 @@ classifiers = [
 # operator, who may want a newer vLLM for an unrelated fix, and it would be stale within
 # two weeks anyway (7 minor releases in the 101 days to 2026-08-07). Capping buys nothing
 # because the breakages that matter land *inside* a satisfied range; what catches those is
-# the guarded import in model.py and CI running the real tests against vLLM main.
+# the nightly CI job running the real suite — generation included — against vLLM main,
+# with `TESTED_VLLM` recording the build that last passed.
+#
+# That is not a preference, it is measured. vLLM's own bart-plugin caps at
+# `vllm<=0.24.0`, and its Florence-2 model has been dead since **0.16.0** — an unguarded
+# `from vllm.attention.layer import ...` at florence2.py:16, orphaned when vLLM deleted
+# that package in a608b4c6c2 (#32064). The cap was satisfied and the plugin was broken
+# anyway, for most of its own declared range, for ~6 months. It has no CI. Reproduced
+# 2026-08-14 against vLLM 0.26.0: `ModuleNotFoundError: No module named 'vllm.attention'`.
 dependencies = ["vllm>=0.26.0"]
 
 [project.optional-dependencies]

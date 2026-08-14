@@ -132,19 +132,20 @@ change was fallout from a vLLM-wide refactor (`vllm/attention/` deleted, `rope_s
 `rope_parameters`, model-protocol methods renamed). Because this copy is provably
 unmodified, upgrading is a **re-extraction, not a merge**.
 
-Because the copy is unmodified, upgrading is a **re-vendor, not a merge**: `curl` the file
-at the new ref, redo the two import rewrites, run the tests. When an upstream refactor
-breaks the import, Python names the moved symbol and vLLM logs it — the fix is always the
-same, re-vendor from a newer ref (CONTRIBUTING.md).
-ImportError: vllm-gptneox-plugin could not import its model against vLLM 0.27.0.
+In practice that means: `curl` the file at the new ref, redo the two import rewrites, run
+the tests — CONTRIBUTING.md §"The routine that keeps this repo alive".
 
-  ImportError: cannot import name 'Attention' from 'vllm.model_executor.layers.attention'
+When an upstream refactor moves a symbol, the failure is loud but **indirect**, and it is
+worth knowing the shape before you meet it. `register()` hands vLLM a `"module:class"`
+string, so nothing imports `gpt_neox.py` until vLLM resolves the architecture. At that
+point Python names the moved symbol in a traceback, but vLLM logs that traceback and
+surfaces only a generic *"failed to be inspected. Please check the logs."* The real cause
+is always in the log, never in the error.
 
-This is most likely an upstream refactor, not a broken install: … Last version whose tests
-were green here: 0.26.0 (568afb3a1, 2026-08-08). Either install that version, or re-extract
-the model against the newer one:
-    re-vendor the model — see CONTRIBUTING.md §"Re-vendoring"
-```
+The nightly CI job exists so that arrives as a `upstream-drift` issue the morning it lands,
+rather than as a user's bug report months later. `TESTED_VLLM` in `__init__.py` records the
+build that last passed, and `register()` logs it next to the vLLM actually running, so the
+two numbers are in every startup log.
 
 ## When this doesn't work
 
