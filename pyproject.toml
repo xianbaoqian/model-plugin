@@ -4,13 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-deepseek-v4-plugin"
-version = "0.0.1"
-description = "Experiment: can vllm/models/deepseek_v4/ be lifted out of tree as a plugin?"
+version = "0.1.0"
+description = "DeepSeek-V4 for vLLM, out of tree, vendored from the commit it runs against"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-# Pinned exactly, not as a range. This model changed 21 of its 39 files in the 12 days
-# between v0.26.0 and main, so a range would be a lie.
-dependencies = ["vllm==0.26.0"]
+
+# A floor, NOT an exact pin. `vllm==0.26.0` here made the resolver uninstall the very
+# vLLM build this plugin was being tested against and restore stock vLLM from PyPI --
+# silently undoing an eviction and invalidating the whole experiment. Install with
+# --no-deps when the target vLLM is a local build.
+dependencies = ["vllm"]
 
 [project.entry-points."vllm.general_plugins"]
 deepseek_v4 = "vllm_ds4_entry:register"

@@ -13,8 +13,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_deepseek_v4_plugin._plugin_lib import PLUGIN_LIB
-
 
 @triton.jit(do_not_specialize=["num_tokens"])
 def _fused_inv_rope_fp8_quant_per_head(
@@ -206,7 +204,7 @@ def fused_inv_rope_fp8_quant(
 
     # Run kernel through a custom op so inductor sees an opaque boundary.
     # It's a pytorch bug, see https://github.com/vllm-project/vllm/issues/41106
-    fp8_buf, scale_buf = torch.ops.vllm_deepseek_v4_plugin.fused_inv_rope_fp8_quant_kernel(
+    fp8_buf, scale_buf = torch.ops.vllm.fused_inv_rope_fp8_quant_kernel(
         o,
         positions,
         cos_sin_cache,
@@ -259,7 +257,6 @@ def _fused_inv_rope_fp8_quant_kernel_impl(
     )
     grid = (tma_aligned_T, n_groups * heads_per_group)
     use_gdc = current_platform.is_arch_support_pdl()
-    pdl_kwargs = {"launch_pdl": True} if use_gdc else {}
     _fused_inv_rope_fp8_quant_per_head[grid](
         o,
         positions,
@@ -283,8 +280,8 @@ def _fused_inv_rope_fp8_quant_kernel_impl(
         HALF_ROPE=half_rope,
         TMA_ALIGNED_SCALES=tma_aligned_scales,
         USE_GDC=use_gdc,
+        launch_pdl=use_gdc,
         num_stages=1,
-        **pdl_kwargs,
         num_warps=1,
     )
     return fp8_buf, scale_buf
@@ -328,5 +325,4 @@ direct_register_custom_op(
     op_name="fused_inv_rope_fp8_quant_kernel",
     op_func=_fused_inv_rope_fp8_quant_kernel_impl,
     fake_impl=_fused_inv_rope_fp8_quant_kernel_fake,
-    target_lib=PLUGIN_LIB,
 )
