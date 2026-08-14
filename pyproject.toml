@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-deepseek-v4-plugin"
+version = "0.0.1"
+description = "Experiment: can vllm/models/deepseek_v4/ be lifted out of tree as a plugin?"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+# Pinned exactly, not as a range. This model changed 21 of its 39 files in the 12 days
+# between v0.26.0 and main, so a range would be a lie.
+dependencies = ["vllm==0.26.0"]
+
+[project.entry-points."vllm.general_plugins"]
+deepseek_v4 = "vllm_ds4_entry:register"
+
+[tool.setuptools]
+py-modules = ["vllm_ds4_entry"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["vllm_deepseek_v4_plugin*"]
+
+[tool.setuptools.package-dir]
+"" = "src"
