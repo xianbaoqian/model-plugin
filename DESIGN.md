@@ -198,9 +198,10 @@ retaining the real plugin hierarchy, mapper, and outer loader. This validates
 model composition and names without pretending that a CPU fallback proves a
 GPU attention backend.
 
-The recorded BF16 dummy GPU run validates registration, native model
-construction, synthetic weight initialization, prefill, and decode. A
-release-quality real checkpoint still needs:
+The recorded BF16 dummy GPU matrix validates registration, native model
+construction, synthetic weight initialization, prefill, and decode from both
+the built wheel and source archive in the two stable boundary runtimes plus a
+commit-pinned nightly runtime. A release-quality real checkpoint still needs:
 
 1. exact config/tokenizer/chat-template loading;
 2. a complete loaded-tensor set with no unexplained missing/unexpected names;

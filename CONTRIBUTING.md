@@ -64,8 +64,9 @@ multiple calls, every split boundary, character chunks, and end-of-stream
 flush behavior. Never fix malformed model output by executing a guess.
 
 Version-range changes require the full matrix in
-[VERIFICATION.md](VERIFICATION.md) on both the old and new boundary versions.
-Successful imports alone are not compatibility evidence.
+[VERIFICATION.md](VERIFICATION.md): CPU contracts at both boundaries and the
+wheel/source-archive GPU cells for each stable boundary plus a commit-pinned
+nightly image. Successful imports alone are not compatibility evidence.
 
 ## Pull-request notes
 

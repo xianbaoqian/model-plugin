@@ -191,7 +191,82 @@ native model implementation, eager execution, token-ID input, a conservative
 A successful run proves discovery through decode. It does not read a Spark3
 checkpoint, tokenizer, or chat template.
 
-## 9. Complete the real-checkpoint release gate
+## 9. Qualify prebuilt GPU images
+
+The release-like matrix uses the exact wheel and source archive built once in
+step 7. It does not use an editable install, resolve plugin dependencies, or
+modify the vLLM package in the image. The public image pins used for the
+recorded arm64 GB300 qualification are:
+
+| Runtime | Immutable official image | Selected arm64 child digest |
+| --- | --- | --- |
+| vLLM 0.26.0 | `vllm/vllm-openai:v0.26.0@sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52` | `sha256:e51157695347d2cee1b13f1ac05369df6216af5d2991b6ad5a2e700861cba4b1` |
+| vLLM 0.27.0 | `vllm/vllm-openai:v0.27.0@sha256:07ea4e292adf3a26b05ac97114b28849cf4551a26beb1fbe7decd3842d752ed7` | `sha256:7441a0579b7974fe00eec2c41a5710bcd0dc3dafc03edcdc5663158dd68286cf` |
+| Commit-pinned nightly | `vllm/vllm-openai:nightly-e9d1398d9edfd90fcc1cf783805240e3effec013@sha256:95bed119f39e2414973cf7224df31c9a3ed213566138722346d7bd360edf842b` | `sha256:b0b0bb22a4033d905e0096e1a94df5321c421e636c172df8ebf88a6ef2686e8a` |
+
+Run this immediately after step 7, while `DIST_DIR` still names the directory
+containing exactly one wheel and one source archive:
+
+```bash
+PLUGIN_ROOT="$(pwd)"
+WHEEL_NAME="$(basename "$DIST_DIR"/*.whl)"
+SDIST_NAME="$(basename "$DIST_DIR"/*.tar.gz)"
+
+run_cell() {
+  local image="$1"
+  local artifact="$2"
+  docker run --rm --gpus all --ipc=host --platform linux/arm64 \
+    --entrypoint /bin/bash \
+    -e VLLM_PLUGINS=spark3 \
+    -e VLLM_CACHE_ROOT=/tmp/s3-cache \
+    -e TMPDIR=/tmp/s3 \
+    -e "ARTIFACT=/artifacts/$artifact" \
+    -v "$DIST_DIR:/artifacts:ro" \
+    -v "$PLUGIN_ROOT:/plugin-src:ro" \
+    "$image" -lc '
+      set -euo pipefail
+      mkdir -p "$TMPDIR"
+      python3 -c "import importlib.util; assert importlib.util.find_spec(\"vllm_spark3\") is None"
+      python3 -m pip check >/tmp/pip-before.txt 2>&1 || true
+      python3 -m pip install --no-deps "$ARTIFACT"
+      python3 -m pip check >/tmp/pip-after.txt 2>&1 || true
+      cmp /tmp/pip-before.txt /tmp/pip-after.txt
+      python3 -c "import platform, torch; from importlib.metadata import version; assert platform.machine() == \"aarch64\"; assert torch.cuda.is_available(); assert torch.cuda.get_device_capability(0) == (10, 3); print(version(\"vllm\"), torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))"
+      python3 -c "from pathlib import Path; import vllm_spark3; assert \"site-packages\" in str(Path(vllm_spark3.__file__).resolve())"
+      cd /plugin-src
+      python3 verify.py
+      python3 run_dummy.py
+    '
+}
+
+IMAGES=(
+  "vllm/vllm-openai:v0.26.0@sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52"
+  "vllm/vllm-openai:v0.27.0@sha256:07ea4e292adf3a26b05ac97114b28849cf4551a26beb1fbe7decd3842d752ed7"
+  "vllm/vllm-openai:nightly-e9d1398d9edfd90fcc1cf783805240e3effec013@sha256:95bed119f39e2414973cf7224df31c9a3ed213566138722346d7bd360edf842b"
+)
+
+for image in "${IMAGES[@]}"; do
+  run_cell "$image" "$WHEEL_NAME"
+  run_cell "$image" "$SDIST_NAME"
+done
+```
+
+Why compare `pip check` before and after? A prebuilt runtime image can contain
+unrelated system-package diagnostics. Requiring identical output proves the
+plugin adds no dependency conflict without incorrectly treating those base
+image diagnostics as plugin failures.
+
+Keep `TMPDIR` short. vLLM appends a UUID for an IPC socket, and Linux limits
+Unix-domain socket paths to 107 bytes. A deeply nested temporary directory can
+therefore fail before model construction even when the plugin is correct.
+
+Every cell must start with no importable `vllm_spark3`, resolve the installed
+module from `site-packages`, finish `verify.py`, and end the engine run with
+`SPARK3_DUMMY_OK`. Building and installing these two PyPI-format artifacts does
+not publish them to PyPI. The source-archive cells deliberately retain normal
+pip build isolation, covering the build-from-source installation path.
+
+## 10. Complete the real-checkpoint release gate
 
 When an authoritative checkpoint becomes accessible:
 
@@ -215,23 +290,34 @@ weight tying.
 
 ## Recorded verification
 
-The current branch was verified with the following exact matrix. Both vLLM
-source diff checks were empty before and after testing.
+On 2026-08-23, artifacts built once from plugin commit
+`e40008650e463a75283a2abdbd80bf1955ceeabc` were tested in six isolated GPU
+install cells. For every public image above, the wheel and source archive were
+installed independently with `--no-deps`. Both vLLM source diff checks were
+empty before and after the separate source-compatibility tests.
 
 | Check | Exact environment | Result |
 | --- | --- | --- |
 | Installed lower-bound CPU runtime | Python 3.12.13, aarch64, `vllm 0.26.0+cpu` | 72 tests and `verify.py` passed |
 | Installed upper-minor CPU runtime | Python 3.12.13, aarch64, `vllm 0.27.0+cpu` | 72 tests and `verify.py` passed |
 | Unmodified current source API | `v0.27.2rc0-424-g30b34171b1`, SHA `30b34171b113887e0e08d7f6d06e2e5a5c33b9d2` | 72 tests and `verify.py` passed |
-| Distribution build and contents | isolated wheel-from-sdist build | `twine` and `verify_dist.py` passed |
-| BF16 dummy engine | aarch64 NVIDIA GB300 (compute capability 10.3), Python 3.12.3, `vllm 0.26.1rc1.dev1102+ge9d1398d9`, Torch `2.13.0+cu130`, CUDA 13.0 | `verify.py`, plugin ownership, dummy load, prefill, and two-token decode passed; `SPARK3_DUMMY_OK` |
+| Distribution build and contents | isolated wheel-from-sdist build at plugin commit `e40008650e463a75283a2abdbd80bf1955ceeabc`; wheel SHA-256 `f9ea2e136f4bbed62e345f94a356efee3da554af3c1b9b3b558c06ae0f6ddf97`; source-archive SHA-256 `beeb8527f39b45b04cb238dd460c44f4cf73cda69edc77e3d46360f9465f606f` | `twine` and `verify_dist.py` passed |
+| Official v0.26.0 GPU image × wheel and source archive | aarch64 NVIDIA GB300 (compute capability 10.3), Python 3.12.13, `vllm 0.26.0`, Torch `2.11.0+cu130`, CUDA 13.0 | both cells passed clean installed-boundary and dependency-delta checks, `verify.py`, plugin ownership, dummy load, prefill, and two-token decode; `SPARK3_DUMMY_OK` |
+| Official v0.27.0 GPU image × wheel and source archive | aarch64 NVIDIA GB300 (compute capability 10.3), Python 3.12.13, `vllm 0.27.0`, Torch `2.13.0+cu130`, CUDA 13.0 | both cells passed clean installed-boundary and dependency-delta checks, `verify.py`, plugin ownership, dummy load, prefill, and two-token decode; `SPARK3_DUMMY_OK` |
+| Official commit-pinned nightly GPU image × wheel and source archive | aarch64 NVIDIA GB300 (compute capability 10.3), Python 3.12.3, `vllm 0.26.1rc1.dev1102+ge9d1398d9`, Torch `2.13.0+cu130`, CUDA 13.0 | both cells passed clean installed-boundary and dependency-delta checks, `verify.py`, plugin ownership, dummy load, prefill, and two-token decode; `SPARK3_DUMMY_OK` |
 | Real checkpoint load and reference parity | checkpoint unavailable | not verified |
 
 The first GPU attempt was useful: it failed during construction because the
 plugin's layer factory accepted a positional prefix while real vLLM calls it as
 `prefix=`. The factory and CPU test helper now use that exact keyword contract;
-the full matrix and GPU smoke test passed after the fix. This is why the
+the recorded checkpoint-free matrix passed after the fix. This is why the
 stand-in suite does not replace the final engine run.
+
+The expanded distribution matrix also found two verification-harness issues,
+not plugin defects: a temporary path that exceeded the IPC socket limit, and
+pre-existing dependency diagnostics in the runtime images. The final procedure
+above uses a short temporary path and requires a zero diagnostic delta across
+plugin installation. No Spark3 or vLLM source change was needed for either.
 
 ## Why this workflow is smaller
 

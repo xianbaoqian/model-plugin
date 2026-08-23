@@ -10,8 +10,10 @@ with compatibility and correctness fixes described in [DESIGN.md](DESIGN.md).
 The public Spark3 checkpoint referenced by that PR was not accessible during
 verification. The package is verified for discovery, configuration, model
 inspection, synthetic weight mapping/loading, CPU structural execution, tool
-parsing, and BF16 dummy-weight GPU execution. It is not verified for a real
-Spark3 checkpoint or reference-logit parity. See
+parsing, and BF16 dummy-weight GPU execution. The GPU check passed from both a
+wheel and a source archive in official prebuilt vLLM 0.26.0, 0.27.0, and
+commit-pinned nightly images. It is not verified for a real Spark3 checkpoint
+or reference-logit parity. See
 [VERIFICATION.md](VERIFICATION.md) for the exact boundary.
 
 ## What the plugin registers
@@ -41,13 +43,17 @@ custom operator, worker, scheduler, or vLLM source patch.
 
 ## First-time setup
 
-The declared range is Python 3.10–3.14 with `vllm>=0.26.0,<0.28`. Exact
-`0.26.0+cpu` and `0.27.0+cpu` runtimes are in the recorded verification matrix.
-Install the vLLM build appropriate for the target platform first; vLLM's
+The package metadata declares Python 3.10–3.14 with
+`vllm>=0.26.0,<0.28`; the exact recorded runs used Python 3.12 on arm64. Both
+stable boundary CPU wheels and official arm64 GB300 GPU images are in the
+verification matrix. This plugin is not currently published on PyPI. Install
+the vLLM build appropriate for the target platform first; vLLM's
 [installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/)
 is the source of truth for platform-specific wheels.
 
-Then install this checkout without replacing that runtime:
+For a first checkout, the editable install is the shortest development path.
+`--no-deps` is intentional: it prevents pip from replacing the vLLM build you
+selected for the machine.
 
 ```bash
 git clone --branch example/spark3-model-plugin --single-branch \
@@ -56,6 +62,30 @@ cd model-plugin
 python -m pip install -e . --no-deps
 python -m pip check
 ```
+
+For a release-like install, build both publishable Python artifacts and install
+the wheel in a fresh environment:
+
+```bash
+python -m pip install build twine
+DIST_DIR="$(mktemp -d)"
+python -m build --outdir "$DIST_DIR"
+python -m twine check "$DIST_DIR"/*
+python verify_dist.py "$DIST_DIR"
+python -m pip install "$DIST_DIR"/*.whl --no-deps
+```
+
+Test the source-archive path in another fresh environment by replacing the last
+command with:
+
+```bash
+python -m pip install "$DIST_DIR"/*.tar.gz --no-deps
+```
+
+The wheel and source archive were built and installed locally using the same
+formats accepted by PyPI; version 0.1.0 has not been uploaded to PyPI. The exact
+six-cell prebuilt-image procedure is in
+[VERIFICATION.md](VERIFICATION.md#9-qualify-prebuilt-gpu-images).
 
 Allowlist the entry point so unrelated installed plugins are not loaded:
 
@@ -194,7 +224,8 @@ arbitrary content/tool/content ordering.
 ## Compatibility and claims
 
 The package metadata deliberately requires `vllm>=0.26.0,<0.28`; exact CPU
-runtimes at both minor-version boundaries and a current unmodified source SHA
+runtimes at both minor-version boundaries, a current unmodified source SHA, and
+both distribution formats in the two stable plus one pinned-nightly GPU images
 are covered by the recorded matrix. vLLM model internals are not a stable
 plugin ABI, so widen that range only after running the complete verification
 matrix.
