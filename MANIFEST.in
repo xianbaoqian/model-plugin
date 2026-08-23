@@ -1,0 +1,10 @@
+include CONTRIBUTING.md
+include DESIGN.md
+include LICENSE
+include README.md
+include VERIFICATION.md
+include run_dummy.py
+include verify.py
+include verify_dist.py
+recursive-include tests *.py
+recursive-include tiny_model *.json

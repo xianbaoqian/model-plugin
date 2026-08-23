@@ -1,135 +1,213 @@
-# Design notes
+# Spark3 plugin design
 
-Users want [README.md](README.md). This is for whoever maintains this repo, or copies it as
-a template for another model.
+## Goal and boundary
 
-Vendoring a model out of vLLM is `curl` plus two `sed` rewrites. **Everything that is
-actually hard lives in the 80 lines that connect it to vLLM**, and almost none of it is
-guessable — every rule below exists because the obvious version of it failed, measurably,
-while building this.
+The plugin applies the package boundary demonstrated by the DeepSeek-v4
+extraction to one flat package: the installed distribution owns every
+model-specific Python file, while vLLM remains an unmodified dependency.
 
-## The integration contract
+```text
+installed distribution metadata
+          |
+          v
+vllm.general_plugins: spark3
+          |
+          +--> AutoConfig: spark3 -> Spark3Config
+          +--> ModelRegistry: Spark3ForCausalLM -> lazy model.py target
+          `--> ToolParserManager: spark/spark3 -> lazy tool_parser.py target
+```
 
-| # | Rule | What the obvious version does instead |
-|---|---|---|
-| 1 | Entry point group is **`vllm.general_plugins`** | `vllm.plugins` matches nothing; the plugin looks installed and does nothing |
-| 2 | `register()` runs in **every process** and must be re-entrant | works in the front end, model missing in the workers |
-| 3 | Hand the registry a **`"module:class"` string**, never a class | imports torch before a fork → `Cannot re-initialize CUDA in forked subprocess` |
-| 4 | Target the **model module itself**, not a re-exporting shim | the model-info cache keys on a file that never changes, and serves a stale entry after re-vendoring |
-| 5 | `__init__.py` imports **stdlib only** | the import error is logged and swallowed; vLLM silently serves the Transformers backend |
-| 6 | **Stand down** while the arch is in tree; parse the override with an **allowlist** | installing the plugin changes which code serves the model — and `=False` means *on* |
-| 7 | No **`VLLM_`-prefixed** env vars | `validate_environ` warns every startup, hard-fails under `--fail-on-environ-validation` |
-| 8 | Shipping kernels? Own your **torch namespace** | re-registering a `vllm::` op raises; the plugin cannot coexist with the in-tree copy |
+The package does not mirror vLLM's internal directory hierarchy. Spark3 has no
+custom kernels or platform-specific code, so such directories would add
+ownership ambiguity without adding capability.
 
-The rest of this section is why.
+`__init__.py` exports nothing eagerly. `registration.py` imports only the
+standard library at module import time. Calling `register()` imports the
+minimum registry/config code, but leaves `model.py` and `tool_parser.py` lazy.
+This matters because general plugins execute in front-end, inspection, engine,
+and worker processes.
 
-### 1–2. Discovery, and the multi-process problem
+## Registration invariants
 
-vLLM reads `vllm.general_plugins` from **installed distribution metadata** and calls the
-function in the API server, the engine core, and each TP/PP worker. Two things catch people:
-the group name is easy to get wrong (vLLM's own reference plugin documents `vllm.plugins`,
-which matches nothing), and a plain source checkout registers **nothing**, because
-`importlib.metadata` reads `.dist-info` and not your tree. For the pre-wheel loop use
-`--model-class-overrides` (README §"Running it before there is a wheel").
+Registration is re-entrant and fail-closed:
 
-Because `register()` runs once per process it must be re-entrant and cheap. Ours makes one
-registry call.
+- the `spark3` Transformers model type may be absent or owned by this exact
+  config class;
+- `Spark3ForCausalLM` may be absent or owned by the exact lazy module/class
+  target;
+- both parser aliases may be absent or owned by the exact lazy/eager parser
+  target; and
+- all parser collisions are checked before either alias is added, preventing a
+  half-registered process.
 
-### 3–4. What you register, and where it points
+The entry-point name, architecture, model type, and parser aliases are
+process-global resources. Silently overwriting a different owner would make
+serving depend on plugin discovery order, so it is treated as an error.
 
-Pass a **string**, so vLLM stores a `_LazyRegisteredModel` and imports it in the process
-that will actually build the model. Passing the class imports torch in the parent and breaks
-forked workers.
+## Config semantics
 
-Point at **`pkg.gpt_neox:Class`** — the model file itself. vLLM caches the model's
-`_ModelInfo` to disk keyed on a hash of the target module
-(`_LazyRegisteredModel._get_modelinfo_module_hash`, vLLM `registry.py:912`), so the target
-must be a file that changes when you re-vendor. Measured, by appending a byte to
-`gpt_neox.py` and recomputing:
+`Spark3Config` preserves the PR defaults but validates the executable
+contract:
 
-| target | hashes | on re-vendor |
-|---|---|---|
-| `pkg.model:Class` (a shim) | `model.py` | **stale** — shim never changes |
-| `pkg:Class` (the package) | `__init__.py`, rglobbed | invalidates |
-| `pkg.gpt_neox:Class` | `gpt_neox.py` | invalidates |
+- sizes and counts are positive;
+- query heads are divisible by KV heads;
+- `layer_types` has exactly `num_hidden_layers` entries and contains only full
+  or sliding attention;
+- every used attention type has a positive RoPE theta;
+- the partial rotary factor is in `(0, 1]`; and
+- the resulting rotary width is integral and even.
 
-An earlier version routed through a static `model.py` shim to attach a nicer error message,
-which forced the *package* target (whose hash covers every file) plus a PEP 562
-`__getattr__` to keep the package importable without torch. Naming the model module gets
-the same cache behaviour for free, and the shim — whose message vLLM logs and swallows
-anyway — is gone. The string is built from `__name__`, and a test imports it and asserts it
-lands on the real class in `gpt_neox.py`.
+When no schedule is supplied, layers 3, 7, 11, and so on are full attention;
+the other layers are sliding attention.
 
-### 5. The failure mode that produces no error at all
+Transformers 5 normalizes `rope_parameters` during base configuration
+construction. Assigning Spark3's nested per-attention dictionary before
+`super().__init__()` causes top-level scalar keys to be injected and breaks a
+save/load round trip. The plugin validates local values first, initializes the
+base config, then assigns the nested structure. It also passes the default
+architecture explicitly because the base config otherwise overwrites the
+class-level default with `None`.
 
-`load_plugins_by_group` wraps the entry-point import in a bare `except Exception` and logs.
-A plugin that fails to import is skipped, the architecture never registers, and vLLM
-resolves it through the **Transformers backend** instead. Measured: one INFO line,
-`Resolved architecture: TransformersForCausalLM`, then normal-looking output from a
-different, slower model. Nothing downstream fails.
+The checkpoint's serialized `vocab_size` and `tie_word_embeddings` always win.
+The two public reference implementations disagree on their defaults, and no
+accessible checkpoint resolved that disagreement.
 
-Keeping `__init__.py` on stdlib is what makes that unreachable, and it is worth more than
-any version check. Corollary: `Resolved architecture: <YourArch>` is **not** proof your
-plugin is serving — it prints identically for the in-tree implementation. Log your own line.
+## Model computation
 
-### 6. Stand down, and parse the flag as an allowlist
+For normalized hidden state `x`, Q/K/V are projected together and split in
+Q-then-K-then-V row order. Q and K receive NeoX-style RoPE selected by the
+layer's attention type. Sliding layers pass `sliding_window` unchanged to
+vLLM's per-layer attention API; full layers pass `None`.
 
-`ModelRegistry.register_model` overwrites silently. A plugin that grabs the architecture on
-install changes which code serves a user's model without telling them, and version-skewed
-numerics are a nasty way to discover that. So: yield while vLLM ships the arch, take over
-only under `GPTNEOX_PLUGIN_OVERRIDE=1`, serve unconditionally once upstream drops it.
+The attention gate is computed from the same normalized pre-attention input:
 
-Parse that flag with an allowlist. The natural `value not in ("", "0", "false")` makes
-`False`, `no`, `off` and a stray space all mean *override*, inverting the safety default for
-the most common spellings. When the default is the safe state, unknown input must fall to
-safe.
+```text
+q, k, v = split(q_k_v_proj(x))
+q, k = rope(q, k)
+a = attention(q, k, v)
+g = cast(sigmoid(float32(g_proj(x))), dtype(a))
+a = flatten(unflatten(a, heads, head_dim) * g[..., :, None])
+y = out_proj(a)
+```
 
+The gate projection intentionally receives `quant_config=None`, matching both
+public references. This preserves its native floating-point weights even when
+other projections use a supported quantizer.
 
-## The version lock is the pip pin, and nothing else
+Decoder residual order follows vLLM's fused RMSNorm convention:
 
-`dependencies = ["vllm>=0.26.0"]` — a floor, not a cap. An `==` pin takes the version choice
-away from the operator and would be stale within a fortnight regardless (7 minor releases in
-the 101 days to 2026-08-07); capping buys nothing when the breakages land *inside* the range.
+```text
+x, residual = input_norm(x, residual)
+x = attention(x)
+x, residual = post_attention_norm(x, residual)
+x = down_proj(GELU(gate) * up)
+```
 
-The detector is not a version check. It is **CI running the real tests against vLLM main
-every morning** — the one variable separating `vllm-gguf-plugin` (healthy, tested in vLLM's
-own CI) from `bart-plugin` (three minors stale, no CI anywhere). Both legs now run
-generation, because `wheels.vllm.ai/nightly/cpu` publishes manylinux wheels; import-level
-checks cannot see a signature change that still imports.
+The model class advertises `SupportsPP` and `SupportsQuant`. It does not claim
+LoRA, multimodal, MTP, or a custom attention backend.
 
-## Why the model file is a verbatim copy
+## Parallel construction
 
-`gpt_neox.py` is upstream's file plus two import rewrites, and nothing else. That means:
+Tensor parallelism partitions Q heads and either partitions or replicates KV
+heads using vLLM's `QKVParallelLinear` rules. The plugin raises clear errors
+when the requested TP size cannot divide the Q/KV layout. For the PR defaults,
+TP sizes 1, 2, 4, and 8 are shape-compatible; only TP=1 was exercised by the
+dummy engine qualification.
 
-- upgrading is a **re-vendor, not a merge**
-- comparing output against vLLM's in-tree model is a real check, not a tautology
-- every diff against upstream is signal, so divergence shows up in review
+Pipeline parallel construction follows the current vLLM tied-embedding
+pattern:
 
-The moment someone needs a local change the property is gone, and this repo needs a
-different story — a patch series against a pinned upstream, most likely.
+- the first rank owns the input embedding;
+- if embeddings are tied, the last rank also owns an embedding copy;
+- the last rank always constructs a `ParallelLMHead`; and
+- a tied head shares that rank's embedding parameter through `tie_weights`.
 
-Over twelve months upstream's `gpt_neox.py` took 15 commits and **none were for a GPT-NeoX
-reason**: `vllm/attention/` deleted (151 files), model-protocol methods renamed (164 files),
-`rope_scaling` → `rope_parameters` (104 files). In tree those sweeps are one author, one PR,
-CI over all 290 models at once. Out of tree the same sweep breaks N repos that each find out
-separately. Extraction relocates that cost; it does not remove it.
+This fixes the PR path that attempted to use a missing embedding on the last
+rank. The plugin uses the `AutoWeightsLoader` constructor shared by vLLM 0.26
+and 0.27 and the canonical checkpoint name `model.embedding.weight`; it does
+not pass the PR's removed `skip_prefixes` argument.
 
-## Known gaps
+## Checkpoint loading
 
-- **No PyPI release.** vLLM's own `vllm-bart-plugin` is 404 too, so "two pip installs" is
-  currently one pip install and one git clone for every model plugin that exists.
-- **Unreleased vLLM cannot be a dependency.** PyPI carries 93 `vllm` releases and zero with
-  `rc`/`dev`/local segments, by deliberate CI policy. "Which nightly was this green on" can
-  only ever be a CI log.
-- **The in-tree oracle expires.** `test_plugin_generates_and_matches_the_in_tree_model` is
-  the strongest check here, and it dies the day vLLM drops the architecture — exactly when
-  this plugin starts mattering. Hence the recorded golden in `tests/golden/`.
-- **This model is the easy case.** GPT-NeoX imports no sibling model. **53%** of vLLM's
-  registry-listed model modules import another model's code (AST over 211 files at v0.26.0)
-  and cannot be extracted independently.
-- **This plugin uses one of six hooks.** It registers a model and stops. A plugin can also
-  ship an attention backend, a KV-cache spec, kernels, a quantization method, tool and
-  reasoning parsers, a chat template, and HTTP routes. The six entry-point groups are
-  `vllm.general_plugins`, `vllm.platform_plugins`, `vllm.io_processor_plugins`,
-  `vllm.stat_logger_plugins`, `vllm.endpoint_plugins` (`vllm/plugins/__init__.py:18-30`) and
-  `vllm.logits_processors` (`vllm/v1/sample/logits_processor/__init__.py:48`).
+The primary public reference contract uses fused
+`self_attn.q_k_v_proj.weight`. That name passes through unchanged. For
+converters that emit ordinary split projections, `WeightsMapper` attaches the
+expected shard IDs:
+
+```text
+.q_proj    -> .q_k_v_proj, shard "q"
+.k_proj    -> .q_k_v_proj, shard "k"
+.v_proj    -> .q_k_v_proj, shard "v"
+.gate_proj -> .gate_up_proj, shard 0
+.up_proj   -> .gate_up_proj, shard 1
+```
+
+Tests exercise actual `AutoWeightsLoader` traversal with sentinel tensors, not
+just string replacement. A dummy engine run still bypasses checkpoint naming,
+so a real artifact must pass the release gate separately.
+
+## Tool parser
+
+Spark3's wire tags match another vLLM parser, but its value contract does not:
+Spark3 uses the selected function's JSON Schema to type argument values.
+Reusing that parser would quietly turn numbers and booleans into strings.
+Therefore the flat package owns one lazy parser module.
+
+The parser applies these safety rules:
+
+- no tools or `tool_choice="none"`: pass text through unchanged;
+- named choice: only the selected function can become a tool call, including
+  bare or flattened Responses namespace names;
+- forced Chat choice plus `response_format`: reject the conflicting request;
+- unknown, disallowed, malformed, empty-key, dangling, duplicate XML-key, or
+  nested duplicate JSON-key calls: preserve the raw block as content;
+- string or undeclared values: preserve raw text;
+- integer: exact integer conversion without a float fallback;
+- number: finite decimal conversion, retaining unsafe, underflowed, or
+  amplification-sized values as strings;
+- boolean: only `true`, `1`, `false`, or `0`;
+- array/object: strict JSON with the declared container type; and
+- exact case-insensitive `null`: JSON null, matching the public Spark3
+  reference behavior.
+
+Serialization uses compact JSON with `allow_nan=False`, so the parser cannot
+emit non-standard `NaN` or `Infinity` values. Streaming buffers a complete XML
+block and emits its compact arguments atomically. At end of stream, a partial
+opening-marker prefix is released as content, while a fully opened but
+truncated protocol block is suppressed, matching the public reference policy.
+
+## Intentional differences from PR #53373
+
+| PR behavior | Plugin adaptation | Reason |
+| --- | --- | --- |
+| edits vLLM config/model/registry/parser files | installed general plugin only | zero core delta |
+| obsolete `AutoWeightsLoader(skip_prefixes=...)` | current loader constructor | PR crashes on current main |
+| gate/up mapper only | fused QKV pass-through plus split Q/K/V fallback | conversion compatibility |
+| tied PP head aliases a missing embedding | current endpoint allocation/tie pattern | correct last-rank construction |
+| no Q-head TP check | explicit Q and KV layout validation | fail before malformed sharding |
+| config architecture can be `None` | explicit instance default | reliable local configs |
+| nested RoPE mutates on serialization | assign validated nested data after base init | round-trip stability |
+| positional layer factory | keyword-only `prefix` factory matching `make_layers` | real engine construction |
+| parser ignores tool choice and malformed tails | request-aware strict parser | prevent data loss or wrong calls |
+| permissive numeric fallback | finite, schema-consistent coercion | valid JSON and type safety |
+
+## Verification boundary
+
+CPU tests deliberately replace device/distributed execution leaves while
+retaining the real plugin hierarchy, mapper, and outer loader. This validates
+model composition and names without pretending that a CPU fallback proves a
+GPU attention backend.
+
+The recorded BF16 dummy GPU run validates registration, native model
+construction, synthetic weight initialization, prefill, and decode. A
+release-quality real checkpoint still needs:
+
+1. exact config/tokenizer/chat-template loading;
+2. a complete loaded-tensor set with no unexplained missing/unexpected names;
+3. logits and greedy-token comparison with an authoritative implementation;
+4. a sequence crossing the sliding-window boundary; and
+5. every advertised dtype, TP, PP, and quantization combination.
+
+Until that gate is complete, do not claim checkpoint parity, model quality,
+quantization support, one-million-token context, or a production parallelism
+matrix.

@@ -1,215 +1,205 @@
-# vllm-gptneox-plugin
+# Spark3 model plugin for vLLM
 
-You want to serve GPT-NeoX or Pythia weights on vLLM, and the architecture is not in vLLM
-anymore. Install this next to vLLM and it comes back — same model code, same speed, no
-fork, no `trust_remote_code`.
+This package adds native Spark3 model and tool-call support to vLLM without
+modifying the vLLM repository. It is an out-of-tree adaptation of
+[vLLM PR #53373](https://github.com/vllm-project/vllm/pull/53373) at PR-head
+commit
+[`81efe7883f30582696b69f9b9ea93c4819a8c608`](https://github.com/vllm-project/vllm/commit/81efe7883f30582696b69f9b9ea93c4819a8c608),
+with compatibility and correctness fixes described in [DESIGN.md](DESIGN.md).
 
-> Maintainer docs: [CONTRIBUTING.md](CONTRIBUTING.md) · why it is built this way:
-> [DESIGN.md](DESIGN.md)
+The public Spark3 checkpoint referenced by that PR was not accessible during
+verification. The package is verified for discovery, configuration, model
+inspection, synthetic weight mapping/loading, CPU structural execution, tool
+parsing, and BF16 dummy-weight GPU execution. It is not verified for a real
+Spark3 checkpoint or reference-logit parity. See
+[VERIFICATION.md](VERIFICATION.md) for the exact boundary.
 
-## What you get
+## What the plugin registers
 
-`GPTNeoXForCausalLM` served from this package instead of vLLM's tree:
+One `vllm.general_plugins` entry point named `spark3` registers:
 
+- `model_type="spark3"` as `vllm_spark3.config.Spark3Config`;
+- `Spark3ForCausalLM` as the lazy target
+  `vllm_spark3.model:Spark3ForCausalLM`; and
+- `spark` as the PR-compatible tool-parser name. `spark3` is also provided as
+  a convenience parser alias.
+
+Everything new lives under one flat package:
+
+```text
+src/vllm_spark3/
+├── __init__.py
+├── registration.py
+├── config.py
+├── model.py
+└── tool_parser.py
 ```
-$ GPTNEOX_PLUGIN_OVERRIDE=1 python -c "
-from vllm import LLM, SamplingParams
-llm = LLM(model='EleutherAI/pythia-70m', max_model_len=256, enforce_eager=True,
-          dtype='float32', gpu_memory_utilization=0.5)
-print(llm.generate(['The capital of France is'], SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0].text)
-"
- the capital of the country, and the capital of the country
-```
 
-**Why `GPTNEOX_PLUGIN_OVERRIDE=1`?** vLLM 0.26.0 still ships GPT-NeoX in tree, so by
-default this plugin stands down and vLLM's own copy serves the model — installing it
-changes nothing until you ask, or until upstream drops the architecture. The override
-forces the plugin's copy so you can see it actually working. That run is a 70M checkpoint
-on CPU; the same suite also passes on 4× NVIDIA GB300 (sm_103), including at TP=2.
+Spark3 uses vLLM's stock parallel linear, attention, RoPE, normalization,
+embedding, and weight-loader components. It needs no copied platform tree,
+custom operator, worker, scheduler, or vLLM source patch.
 
-## Install
+## First-time setup
 
-**Not on PyPI yet** — neither is vLLM's own `vllm-bart-plugin`, which is part of why the
-advertised "two pip installs" story for model plugins does not exist yet. For now:
+The declared range is Python 3.10–3.14 with `vllm>=0.26.0,<0.28`. Exact
+`0.26.0+cpu` and `0.27.0+cpu` runtimes are in the recorded verification matrix.
+Install the vLLM build appropriate for the target platform first; vLLM's
+[installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/)
+is the source of truth for platform-specific wheels.
+
+Then install this checkout without replacing that runtime:
 
 ```bash
-uv pip install 'vllm==0.26.0+cpu' \
-  --extra-index-url https://wheels.vllm.ai/0.26.0/cpu \
-  --index-strategy first-index --torch-backend cpu
-
-git clone <this repo> && cd vllm-gptneox-plugin && uv pip install -e .
+git clone --branch example/spark3-model-plugin --single-branch \
+  https://github.com/xianbaoqian/model-plugin.git
+cd model-plugin
+python -m pip install -e . --no-deps
+python -m pip check
 ```
 
-On a GPU box, drop the CPU index and install the ordinary wheel — `pip install
-vllm==0.26.0` — then the plugin. This package contains no compiled code and is identical
-on both.
-
-On a bare Debian/Ubuntu image the CPU wheel needs three system packages:
+Allowlist the entry point so unrelated installed plugins are not loaded:
 
 ```bash
-apt-get install -y libnuma1 g++ python3-dev
+export VLLM_PLUGINS=spark3
 ```
 
-`libnuma1` is dlopened by `vllm._C`; `g++` and the Python headers are used by the torch
-inductor CPU backend, which compiles C++ that `#include`s `Python.h` **even under
-`enforce_eager=True`**. Without them you get `ImportError: libnuma.so.1`,
-`InvalidCxxCompiler: No working C++ compiler found`, or `fatal error: Python.h: No such
-file or directory`. All three were found by running this install on a clean Ubuntu 24.04
-container, not by reasoning about it.
-
-!!! **Do not use `uv run` inside this repo.** In a directory with a `pyproject.toml`, `uv
-run` re-syncs the environment from that file — uninstalling the `vllm==0.26.0+cpu` wheel
-you just pinned and installing PyPI's CUDA build in its place, silently. Measured:
-`Uninstalled 8 packages … 0.26.0+cpu → 0.26.0`, after which `vllm._C` is gone and every
-generation dies with `RuntimeError: Device string must not be empty`. Use
-`.venv/bin/python`, or `uv run --no-sync`.
-
-## First successful use
+Run the CPU-friendly contract verification:
 
 ```bash
-vllm serve EleutherAI/pythia-70m --max-model-len 256 --enforce-eager \
-  --gpu-memory-utilization 0.5
+python verify.py
+python -m pytest -q
 ```
 
-On the CPU backend `--gpu-memory-utilization` controls the fraction of *CPU* memory
-reserved, despite the name. Without it: `ValueError: Available memory on node 0 … is less
-than desired CPU memory utilization (0.92, …)`.
+Expected final lines are:
 
-Nothing in that command mentions the plugin. vLLM finds it through the
-`vllm.general_plugins` entry point and loads it in every process it spawns.
+```text
+All source-level checks passed.
+<N> passed
+```
 
-To confirm *which* implementation is serving, do **not** rely on
-`Resolved architecture: GPTNeoXForCausalLM` — that line prints identically whether the
-plugin or vLLM's in-tree copy is doing the work. Look for the plugin's own line instead:
-`vllm-gptneox-plugin: registered GPTNeoXForCausalLM -> …`, or its stand-down message.
+The current recorded count is 72; it can increase as tests are added. Any
+failure before those sentinels is a real verification failure.
 
-## Running it before there is a wheel
+## Checkpoint-free model smoke test
 
-The entry point in `pyproject.toml` is **install metadata**. `importlib.metadata` reads
-`.dist-info`, not your source tree, so a plain checkout on `PYTHONPATH` registers nothing —
-measured: `entry points visible: []`, `arch registered: False`. Entry points cannot be
-moved out of packaging config; that is what they are.
-
-You do not need them to develop, though. vLLM has a first-class escape hatch:
+On a BF16-capable, vLLM-supported GPU, run:
 
 ```bash
-PYTHONPATH=src python -c "
-from vllm import LLM, SamplingParams
-llm = LLM(model='EleutherAI/pythia-70m', max_model_len=256, enforce_eager=True,
-          gpu_memory_utilization=0.5,
-          model_class_overrides={'GPTNeoXForCausalLM':
-                                 'vllm_gptneox_plugin:GPTNeoXForCausalLM'})
-print(llm.generate(['The capital of France is'],
-                   SamplingParams(temperature=0.0, max_tokens=12))[0].outputs[0].text)"
+VLLM_PLUGINS=spark3 python run_dummy.py
 ```
 
-or on the server: `vllm serve … --model-class-overrides '{"GPTNeoXForCausalLM":
-"vllm_gptneox_plugin:GPTNeoXForCausalLM"}'`.
+The script forces the native vLLM implementation, loads synthetic weights,
+skips tokenizer initialization, and performs prefill plus two decode steps. It
+also asserts that the installed plugin—not an in-tree implementation—owns the
+architecture. Success ends with:
 
-That is `ModelConfig.model_class_overrides` (`vllm/config/model.py`; line 287 in
-v0.26.0, 307 on main), taking the same
-`"module:class"` target as `ModelRegistry.register_model`. vLLM applies it at the single
-chokepoint every model resolve passes through, **including inside each worker** — verified:
-the `Applying model_class_overrides` warning appears once in the front end and again with a
-`(Worker pid=…)` prefix, and output matches the installed path exactly.
+```text
+SPARK3_DUMMY_OK
+```
 
-| | mechanism | needs install | who sets it |
-|---|---|---|---|
-| **shipping** | `vllm.general_plugins` entry point | yes | nobody — `vllm serve` just works |
-| **pre-wheel** | `PYTHONPATH` + `--model-class-overrides` | no | you, per run |
+The generated token IDs are meaningless. A successful smoke test proves
+engine/model plumbing; it cannot prove checkpoint compatibility or model
+quality.
 
-vLLM labels the override "for development and debugging purposes only", which is the right
-reading: it is the loop you use while writing the model, not how users install it.
+## Serving an accessible Spark3 checkpoint
 
-## Why the model file is a verbatim copy
-
-`gpt_neox.py` is upstream's file with exactly two edits — the package-relative imports made
-absolute — plus a banner recording the ref it came from. Keeping it unmodified is the whole
-maintenance strategy. vLLM ships a minor release every ~14 days
-and its model-facing internals are not a public API: in the twelve months before v0.26.0,
-upstream's `gpt_neox.py` was edited 15 times and **not once for a GPT-NeoX reason** — every
-change was fallout from a vLLM-wide refactor (`vllm/attention/` deleted, `rope_scaling` →
-`rope_parameters`, model-protocol methods renamed). Because this copy is provably
-unmodified, upgrading is a **re-extraction, not a merge**.
-
-In practice that means: `curl` the file at the new ref, redo the two import rewrites, run
-the tests — CONTRIBUTING.md §"The routine that keeps this repo alive".
-
-When an upstream refactor moves a symbol, the failure is loud but **indirect**, and it is
-worth knowing the shape before you meet it. `register()` hands vLLM a `"module:class"`
-string, so nothing imports `gpt_neox.py` until vLLM resolves the architecture. At that
-point Python names the moved symbol in a traceback, but vLLM logs that traceback and
-surfaces only a generic *"failed to be inspected. Please check the logs."* The real cause
-is always in the log, never in the error.
-
-The nightly CI job exists so that arrives as a `upstream-drift` issue the morning it lands,
-rather than as a user's bug report months later. `TESTED_VLLM` in `__init__.py` records the
-build that last passed, and `register()` logs it next to the vLLM actually running, so the
-two numbers are in every startup log.
-
-## When this doesn't work
-
-- **A skipped plugin does not raise — it gives you a different model.** If this package
-  failed to import, vLLM logs an 18-line `logger.exception` traceback and carries on (its
-  loader catches everything — `vllm/plugins/__init__.py:68-72`). Nothing downstream fails:
-  the architecture never registers, and vLLM resolves `GPTNeoXForCausalLM` through its
-  Transformers backend instead. Measured: one INFO line, `Resolved
-  architecture: TransformersForCausalLM`, then normal-looking output from a slower
-  implementation. The defence is that `__init__.py` imports only stdlib — no vLLM, no
-  torch — so an upstream refactor cannot stop it loading.
-- **This plugin ships no kernels — a choice, not a limit.** GPT-NeoX composes vLLM's stock
-  layers. A plugin that needs more can go further: `Attention(..., attn_backend=…)` takes
-  an out-of-tree backend, `AttentionLayerBase` adds a novel attention-like layer,
-  `@register_kv_cache_spec` adds a KV layout, `direct_register_custom_op(target_lib=…)`
-  ships real Triton/CUDA kernels **in your own torch namespace** (reuse `vllm::` and
-  `torch.library` raises on the duplicate). What still needs an upstream PR is changing a
-  *shared* layer's semantics, and MTP/speculative wiring in `config/speculative.py`.
-- **`VLLM_PLUGINS` is an allowlist of names, not a switch.** `VLLM_PLUGINS=gptneox` loads
-  only this plugin. Unset loads everything. `VLLM_PLUGINS=""` loads nothing. `VLLM_PLUGINS=all`
-  loads *nothing*, because no plugin is named `all`. It is also **global across five of
-  vLLM's six plugin groups**, so naming one plugin silently disables the others.
-- **The plugin defers to vLLM by default.** While vLLM still ships `GPTNeoXForCausalLM` in
-  tree, installing this changes nothing — it logs that it stood down. Set
-  `GPTNEOX_PLUGIN_OVERRIDE=1` to take over.
-
-## Troubleshooting
-
-**`ValueError: Model architectures ['GPTNeoXForCausalLM'] are not supported`**
-The plugin is not installed in the same environment as vLLM. Check the group name — it is
-`vllm.general_plugins`, not `vllm.plugins`:
+Once a checkpoint contains its config, weights, tokenizer, and chat template,
+the intended command is:
 
 ```bash
-python -c "from importlib.metadata import entry_points; print([(e.name, e.value) for e in entry_points(group='vllm.general_plugins')])"
+VLLM_PLUGINS=spark3 vllm serve /models/spark3 \
+  --model-impl vllm \
+  --enable-auto-tool-choice \
+  --tool-call-parser spark
 ```
 
-**vLLM logs `is already supported in tree; standing down`** — working as intended. Set
-`GPTNEOX_PLUGIN_OVERRIDE=1`.
+Keep `--model-impl vllm` during qualification so a Transformers fallback
+cannot hide a plugin registration failure. Before production use, complete the
+real-checkpoint and reference-parity gate in [VERIFICATION.md](VERIFICATION.md).
 
-**`ImportError: libnuma.so.1`** — `apt-get install -y libnuma1`.
+## Architecture in one page
 
-**`InvalidCxxCompiler`** — `apt-get install -y g++`.
+Spark3 is a decoder-only model with a four-layer repeating attention schedule:
+three sliding-window layers followed by one full-attention layer. The PR
+defaults are 28 layers, hidden size 2048, GeGLU intermediate size 6656, eight
+query heads, two KV heads, and head size 256.
 
-**`fatal error: Python.h`** — `apt-get install -y python3-dev`.
+The two attention types use different RoPE settings:
 
-**`RuntimeError: Device string must not be empty`** — your vLLM is no longer the CPU build.
-`pip show vllm | grep Version` should say `0.26.0+cpu`. If the `+cpu` is gone, something
-re-resolved your environment — most often `uv run` inside this repo.
+| Attention type | Window | RoPE theta | Rotary fraction |
+| --- | ---: | ---: | ---: |
+| `sliding_attention` | 512 | 10,000 | 1.0 |
+| `full_attention` | full context | 5,000,000 | 0.25 |
 
-## Project layout
+Each attention layer has a headwise output gate. If `A(x)` is the attention
+result and `G(x)` is the unquantized gate projection, the value sent to the
+output projection is:
 
+```text
+reshape(A(x), heads, head_dim)
+  * sigmoid(float32(G(x)))[..., heads, None]
 ```
-src/vllm_gptneox_plugin/
-  __init__.py     register() — the entry point vLLM calls in every process
-  gpt_neox.py     the model, extracted verbatim from vLLM v0.26.0
-tests/
-  test_plugin.py  the contract, then real generation on EleutherAI/pythia-70m
+
+The MLP is exact GeGLU: `GELU(gate) * up`, followed by the down projection.
+All projections and norms are bias-free in the reference implementation.
+
+## Weight-name contract
+
+The public reference implementations agree on a fused checkpoint Q/K/V tensor
+and split gate/up MLP tensors. The loader also accepts split Q, K, and V as a
+defensive conversion path.
+
+| Checkpoint name | Runtime target |
+| --- | --- |
+| `model.embedding.weight` | vocabulary-parallel embedding |
+| `model.layers.L.self_attn.q_k_v_proj.weight` | fused Q/K/V projection |
+| `model.layers.L.self_attn.{q,k,v}_proj.weight` | optional packed Q/K/V shards |
+| `model.layers.L.self_attn.g_proj.weight` | headwise attention gate |
+| `model.layers.L.self_attn.out_proj.weight` | row-parallel output |
+| `model.layers.L.mlp.{gate,up}_proj.weight` | packed GeGLU projection |
+| `model.layers.L.mlp.down_proj.weight` | row-parallel MLP output |
+| `model.layers.L.{input_layernorm,post_attention_layernorm}.weight` | residual norms |
+| `model.norm.weight` | final norm |
+| `lm_head.weight` | output head when embeddings are untied |
+
+At the PR defaults, fused Q/K/V has logical shape `[3072, 2048]`: Q occupies
+2048 rows, then K and V occupy 512 rows each. The plugin's synthetic loader
+tests check both fused loading and all five split-to-packed mappings.
+
+## Tool-call format
+
+Spark3 emits XML-like calls:
+
+```text
+<tool_call>set_state
+<arg_key>count</arg_key><arg_value>42</arg_value>
+<arg_key>active</arg_key><arg_value>true</arg_value>
+</tool_call>
 ```
 
-The plugin is **80 lines** (`__init__.py` alone); `gpt_neox.py` is upstream's 330,
-unmodified; the rest is tests. No build step, no tooling — vendoring a model is `curl` plus
-two `sed` rewrites. Getting the file was never the hard part; the integration contract is.
+Unlike a superficially similar parser already in vLLM, Spark3 converts values
+using each function's JSON Schema. Integers, finite numbers, booleans, arrays,
+objects, and `null` become matching JSON values; strings and undeclared fields
+remain strings. Malformed, unknown, duplicate XML argument-key, nested JSON
+duplicate-key, or disallowed named calls are preserved as assistant content
+rather than executed. Forced Chat tool choices reject a simultaneous
+`response_format` instead of silently applying conflicting output grammars.
 
-## License
+Streaming is atomic per completed tool block: XML fragments are buffered until
+`</tool_call>`, then one compact JSON argument object is emitted. It is not
+incremental argument streaming. Ordinary text after a tool call should be
+treated as aggregate assistant content because one parser delta cannot encode
+arbitrary content/tool/content ordering.
 
-Apache-2.0, matching vLLM. `gpt_neox.py` retains its upstream copyright headers; it is
-vLLM's code, adapted in turn from Hugging Face's `modeling_gpt_neox.py`.
+## Compatibility and claims
+
+The package metadata deliberately requires `vllm>=0.26.0,<0.28`; exact CPU
+runtimes at both minor-version boundaries and a current unmodified source SHA
+are covered by the recorded matrix. vLLM model internals are not a stable
+plugin ABI, so widen that range only after running the complete verification
+matrix.
+
+Verified claims and remaining gates are maintained in
+[VERIFICATION.md](VERIFICATION.md). Implementation rationale and the exact
+differences from PR #53373 are in [DESIGN.md](DESIGN.md). Contributors should
+start with [CONTRIBUTING.md](CONTRIBUTING.md).
