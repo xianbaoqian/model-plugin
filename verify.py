@@ -59,7 +59,7 @@ def main() -> int:
         failures.append("model registration")
 
     print("\n== local Hugging Face config ==")
-    model_dir = Path(__file__).parent / "tiny_model"
+    model_dir = Path(__file__).parent / "spark3_dummy_model"
     config = AutoConfig.from_pretrained(model_dir)
     config_ok = config.model_type == "spark3" and config.architectures == [ARCHITECTURE]
     print(f"  {'ok ' if config_ok else 'FAIL'} {type(config).__name__}")

@@ -7,6 +7,11 @@ commit
 [`81efe7883f30582696b69f9b9ea93c4819a8c608`](https://github.com/vllm-project/vllm/commit/81efe7883f30582696b69f9b9ea93c4819a8c608),
 with compatibility and correctness fixes described in [DESIGN.md](DESIGN.md).
 
+Start with [USAGE.md](USAGE.md) for task-oriented install, build, container,
+smoke-test, serving, and tool-calling commands. See
+[PR_COMPARISON.md](PR_COMPARISON.md) for the exact file and behavior mapping
+against the original PR.
+
 The public Spark3 checkpoint referenced by that PR was not accessible during
 verification. The package is verified for discovery, configuration, model
 inspection, synthetic weight mapping/loading, CPU structural execution, tool
@@ -232,5 +237,6 @@ matrix.
 
 Verified claims and remaining gates are maintained in
 [VERIFICATION.md](VERIFICATION.md). Implementation rationale and the exact
-differences from PR #53373 are in [DESIGN.md](DESIGN.md). Contributors should
-start with [CONTRIBUTING.md](CONTRIBUTING.md).
+differences from PR #53373 are in [PR_COMPARISON.md](PR_COMPARISON.md), with
+design rationale in [DESIGN.md](DESIGN.md). Contributors should start with
+[CONTRIBUTING.md](CONTRIBUTING.md).

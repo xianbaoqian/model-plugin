@@ -55,9 +55,9 @@ def test_config_serialization_round_trip_preserves_nested_rope() -> None:
     }
 
 
-def test_auto_config_loads_the_tiny_fixture() -> None:
+def test_auto_config_loads_the_spark3_dummy_fixture() -> None:
     register()
-    model_dir = Path(__file__).resolve().parents[1] / "tiny_model"
+    model_dir = Path(__file__).resolve().parents[1] / "spark3_dummy_model"
 
     config = AutoConfig.from_pretrained(model_dir)
     raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))

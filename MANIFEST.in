@@ -1,10 +1,12 @@
 include CONTRIBUTING.md
 include DESIGN.md
 include LICENSE
+include PR_COMPARISON.md
 include README.md
+include USAGE.md
 include VERIFICATION.md
 include run_dummy.py
 include verify.py
 include verify_dist.py
 recursive-include tests *.py
-recursive-include tiny_model *.json
+recursive-include spark3_dummy_model *.json

@@ -281,7 +281,7 @@ def _patch_execution_leaves(monkeypatch, pipeline=None, tp_size=1) -> None:
     )
 
 
-def _tiny_config(*, tie_word_embeddings=False, gate=True) -> Spark3Config:
+def _spark3_test_config(*, tie_word_embeddings=False, gate=True) -> Spark3Config:
     return Spark3Config(
         vocab_size=16,
         hidden_size=16,
@@ -307,7 +307,7 @@ def _vllm_config(config: Spark3Config) -> VllmConfig:
 @pytest.fixture
 def constructed_model(monkeypatch) -> Spark3ForCausalLM:
     _patch_execution_leaves(monkeypatch)
-    return Spark3ForCausalLM(vllm_config=_vllm_config(_tiny_config()))
+    return Spark3ForCausalLM(vllm_config=_vllm_config(_spark3_test_config()))
 
 
 def test_model_declares_the_native_interfaces() -> None:
@@ -358,7 +358,7 @@ def test_full_model_constructs_and_runs_all_four_attention_types(
 
 def test_headwise_gate_can_be_disabled(monkeypatch) -> None:
     _patch_execution_leaves(monkeypatch)
-    model = Spark3ForCausalLM(vllm_config=_vllm_config(_tiny_config(gate=False)))
+    model = Spark3ForCausalLM(vllm_config=_vllm_config(_spark3_test_config(gate=False)))
 
     assert all(not hasattr(layer.self_attn, "g_proj") for layer in model.model.layers)
 
@@ -492,7 +492,7 @@ def test_pipeline_endpoints_allocate_tied_embeddings_correctly(
         pipeline=_Pipeline(first=first, last=last),
     )
     model = Spark3ForCausalLM(
-        vllm_config=_vllm_config(_tiny_config(tie_word_embeddings=tied))
+        vllm_config=_vllm_config(_spark3_test_config(tie_word_embeddings=tied))
     )
 
     assert isinstance(model.model.embedding, _Embedding) is has_embedding

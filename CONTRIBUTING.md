@@ -39,9 +39,13 @@ when changing the model, config, loader, packaging, or supported vLLM range.
 - `config.py`: serialized checkpoint semantics and validation.
 - `model.py`: native vLLM model composition and weight mapping.
 - `tool_parser.py`: Spark3-specific XML and schema-typing behavior.
-- `tiny_model/config.json`: deterministic checkpoint-free engine fixture.
+- `spark3_dummy_model/config.json`: deterministic checkpoint-free Spark3
+  engine fixture.
 - `verify_dist.py`: wheel/source-archive package allowlist.
 - `tests/`: CPU contracts and source/installed plugin boundaries.
+- `USAGE.md`: copy-paste commands for user installation and serving scenarios.
+- `PR_COMPARISON.md`: evidence-backed mapping to PR #53373; update it when the
+  upstream PR or adaptation changes.
 
 Do not add platform directories or custom operators unless Spark3 introduces
 math that stock vLLM cannot express. Do not copy files into a `vllm/` namespace

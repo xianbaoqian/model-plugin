@@ -106,7 +106,7 @@ The script requires installed distribution metadata and checks:
 
 1. exactly one `spark3` general entry point;
 2. repeated config/model/parser registration;
-3. loading `tiny_model/config.json` through `AutoConfig`;
+3. loading `spark3_dummy_model/config.json` through `AutoConfig`;
 4. nested RoPE serialization round trip;
 5. lazy model inspection reports text generation and PP;
 6. all five split-to-packed projection mappings; and
@@ -142,7 +142,7 @@ python verify_dist.py "$DIST_DIR"
 The default build creates the wheel from a fresh source archive, avoiding stale
 local `build/` contents. `verify_dist.py` enforces that the wheel contains only
 `vllm_spark3` plus metadata, and that the source archive contains the package,
-tests, tiny config, scripts, license, and documentation. Do not replace this
+tests, Spark3 dummy config, scripts, license, and documentation. Do not replace this
 with a direct dirty-tree wheel build.
 
 For the strongest packaging test, use a fresh environment containing the
@@ -307,11 +307,12 @@ empty before and after the separate source-compatibility tests.
 | Official commit-pinned nightly GPU image × wheel and source archive | aarch64 NVIDIA GB300 (compute capability 10.3), Python 3.12.3, `vllm 0.26.1rc1.dev1102+ge9d1398d9`, Torch `2.13.0+cu130`, CUDA 13.0 | both cells passed clean installed-boundary and dependency-delta checks, `verify.py`, plugin ownership, dummy load, prefill, and two-token decode; `SPARK3_DUMMY_OK` |
 | Real checkpoint load and reference parity | checkpoint unavailable | not verified |
 
-The first GPU attempt was useful: it failed during construction because the
-plugin's layer factory accepted a positional prefix while real vLLM calls it as
-`prefix=`. The factory and CPU test helper now use that exact keyword contract;
-the recorded checkpoint-free matrix passed after the fix. This is why the
-stand-in suite does not replace the final engine run.
+The first GPU attempt was useful: an intermediate extraction used a callback
+parameter name that did not match the `prefix=` keyword passed by `make_layers`.
+The final callback and CPU helper use that exact keyword contract. The original
+PR's `lambda prefix: ...` already accepts `prefix=`, so this was an adaptation
+bug rather than a defect in the PR. This is why the stand-in suite does not
+replace the final engine run.
 
 The expanded distribution matrix also found two verification-harness issues,
 not plugin defects: a temporary path that exceeded the IPC socket limit, and
@@ -326,7 +327,7 @@ The verification stays focused because the implementation is focused:
 - one flat package instead of a copied vLLM tree;
 - lazy model and parser targets instead of device imports at discovery time;
 - stock vLLM layers instead of custom platform kernels;
-- one deterministic tiny fixture for discovery and engine smoke tests;
+- one deterministic Spark3 dummy fixture for discovery and engine smoke tests;
 - synthetic tensors that test the actual loader boundary before large weights
   are involved; and
 - one reusable distribution allowlist instead of manual archive inspection.

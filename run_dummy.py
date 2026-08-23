@@ -11,7 +11,7 @@ from pathlib import Path
 from vllm import LLM, ModelRegistry, SamplingParams
 from vllm.inputs import TokensPrompt
 
-MODEL_DIR = Path(__file__).resolve().parent / "tiny_model"
+MODEL_DIR = Path(__file__).resolve().parent / "spark3_dummy_model"
 
 
 def main() -> None:

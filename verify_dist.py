@@ -21,13 +21,15 @@ SDIST_FILES = {
     "DESIGN.md",
     "LICENSE",
     "MANIFEST.in",
+    "PR_COMPARISON.md",
     "README.md",
+    "USAGE.md",
     "VERIFICATION.md",
     "pyproject.toml",
     "run_dummy.py",
     "verify.py",
     "verify_dist.py",
-    "tiny_model/config.json",
+    "spark3_dummy_model/config.json",
 }
 
 

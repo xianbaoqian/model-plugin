@@ -2,9 +2,8 @@
 
 ## Goal and boundary
 
-The plugin applies the package boundary demonstrated by the DeepSeek-v4
-extraction to one flat package: the installed distribution owns every
-model-specific Python file, while vLLM remains an unmodified dependency.
+The plugin uses one flat out-of-tree package: the installed distribution owns
+every Spark3-specific Python file, while vLLM remains an unmodified dependency.
 
 ```text
 installed distribution metadata
@@ -187,9 +186,13 @@ truncated protocol block is suppressed, matching the public reference policy.
 | no Q-head TP check | explicit Q and KV layout validation | fail before malformed sharding |
 | config architecture can be `None` | explicit instance default | reliable local configs |
 | nested RoPE mutates on serialization | assign validated nested data after base init | round-trip stability |
-| positional layer factory | keyword-only `prefix` factory matching `make_layers` | real engine construction |
 | parser ignores tool choice and malformed tails | request-aware strict parser | prevent data loss or wrong calls |
 | permissive numeric fallback | finite, schema-consistent coercion | valid JSON and type safety |
+
+The PR's `lambda prefix: ...` and the plugin's keyword-only
+`lambda *, prefix: ...` both accept `prefix=`. The plugin signature simply makes
+the callback contract explicit; it is not a functional PR fix. See
+[PR_COMPARISON.md](PR_COMPARISON.md) for the complete mapping.
 
 ## Verification boundary
 
